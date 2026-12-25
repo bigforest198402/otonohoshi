@@ -89,7 +89,7 @@ function renderSettings(){
   <section class="card">
    <h2>教材パック</h2>
    <p>Google ドライブや端末のファイルから、Android用の教材パックを選びます。取り込んだ教材は差し替えまでこの端末に保存します。</p>
-   <label class="field">教材パックを選ぶ<input type="file" id="bookPack"></label>
+   <label class="field">教材パックを選ぶ<input type="file" id="bookPack" accept="application/octet-stream,application/json"></label>
    <p class="status" id="bookStatus" role="status">${installed.length?installed.length+'巻を保存済み':'教科書は未登録です。基礎れんしゅうはすぐに使えます。'}</p>
    <ul class="book-list">${installed.map(book=>`<li><span><strong>${esc(bookNames[book.number])}</strong><br><small>版 ${book.revision} · 採点 ${book.scores}件 · 画像 ${book.pages}枚</small></span><button type="button" data-delete-book="${book.number}">削除</button></li>`).join('')}</ul>
   </section>

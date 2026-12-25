@@ -1,4 +1,4 @@
-const BUILD_VERSION = "1.4.1-pwa.2-073a2d398ac1e1df";
+const BUILD_VERSION = "1.4.1-pwa.3-5bc5ad8c86ec4c24";
 const APP_FILES = ["app.js","audio-timing.js","backup.js","data.js","engine.js","icon-192.png","icon-512.png","icon-maskable-512.png","index.html","manifest.webmanifest","materials.js","midi-input.js","pitch.js","pwa-status.js","score-tools.js","score-view.js","style.css","timing-import.js"];
 const scope = self.registration.scope;
 const cachePrefix = 'otonohoshi-pwa:'+scope+':';
