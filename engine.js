@@ -1,5 +1,5 @@
 export class PracticeEngine {
- constructor(events,{mode='wait',bpm=80,speed=1,onHit=()=>{},onFinish=()=>{}}={}){this.events=events;this.mode=mode;this.rate=bpm*speed/60;this.onHit=onHit;this.onFinish=onFinish;this.end=events.reduce((m,e)=>Math.max(m,e.beat+e.duration),0);this.reset();}
+ constructor(events,{mode='wait',bpm=80,speed=1,rhythmOnly=false,onHit=()=>{},onFinish=()=>{}}={}){this.events=events;this.mode=mode;this.rhythmOnly=rhythmOnly;this.rate=bpm*speed/60;this.onHit=onHit;this.onFinish=onFinish;this.end=events.reduce((m,e)=>Math.max(m,e.beat+e.duration),0);this.reset();}
  reset(){this.beat=-4;this.running=false;this.finished=false;this.hits=new Map();this.missed=new Set();this.wrong=0;this.timing=[];this.timingBeats=[];this.waiting=false;}
  start(){if(!this.finished)this.running=true;}
  pause(){this.running=false;}
@@ -13,10 +13,11 @@ export class PracticeEngine {
  }
  input(note){if(!this.running||this.beat<-.5)return false;let i;
   if(this.mode==='wait'){i=this.expected;if(i<0||Math.abs(this.beat-this.events[i].beat)>.55)return false;}
-  else{i=-1;let distance=Infinity;this.events.forEach((e,j)=>{const delta=Math.abs(e.beat-this.beat);if(e.notes.includes(note)&&!this.hits.get(j)?.has(note)&&!this.missed.has(j)&&delta<=.65&&delta<distance){i=j;distance=delta;}});}
-  if(i<0||!this.events[i]?.notes.includes(note)){this.wrong++;return false;}
-  if(!this.hits.has(i))this.hits.set(i,new Set());if(this.hits.get(i).has(note))return false;
-  this.hits.get(i).add(note);const offset=this.beat-this.events[i].beat;this.timing.push(Math.abs(offset)/this.rate);this.timingBeats.push(offset);this.onHit(note,i);this.waiting=false;return true;
+  else{i=-1;let distance=Infinity;this.events.forEach((e,j)=>{const delta=Math.abs(e.beat-this.beat),expected=this.rhythmOnly?e.notes[0]:note;if(e.notes.includes(expected)&&!this.hits.get(j)?.has(expected)&&!this.missed.has(j)&&delta<=.65&&delta<distance){i=j;distance=delta;}});}
+  if(i<0||!this.events[i]?.notes.length||!this.rhythmOnly&&!this.events[i].notes.includes(note)){this.wrong++;return false;}
+  const expected=this.rhythmOnly?this.events[i].notes[0]:note;
+  if(!this.hits.has(i))this.hits.set(i,new Set());if(this.hits.get(i).has(expected))return false;
+  this.hits.get(i).add(expected);const offset=this.beat-this.events[i].beat;this.timing.push(Math.abs(offset)/this.rate);this.timingBeats.push(offset);this.onHit(note,i);this.waiting=false;return true;
  }
  result(){const total=this.events.reduce((a,e)=>a+e.notes.length,0),hits=[...this.hits.values()].reduce((a,s)=>a+s.size,0);
   const pitch=total?100*hits/(total+this.wrong):0;

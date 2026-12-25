@@ -6,6 +6,35 @@ export function notesForPart(event,part='all'){
  return notes.filter(n=>event.notes.includes(n));
 }
 
+export function leftHandChords(score){
+ return score.events.flatMap(event=>{
+  const notes=notesForPart(event,'left');
+  return notes.length>=3?[{beat:event.beat,notes}]:[];
+ });
+}
+
+export function ensembleScore(score,choices){
+ const chords=new Map(leftHandChords(score).map(({beat,notes})=>[beat,notes]));
+ if(!chords.size||!choices||typeof choices!=='object')return null;
+ for(const [beat,notes] of chords){
+  if(!Object.hasOwn(choices,beat)||choices[beat]!==null&&!notes.includes(choices[beat]))return null;
+ }
+ const events=score.events.map(event=>{
+  const originalLeft=chords.get(event.beat);
+  if(!originalLeft)return event;
+  const note=choices[event.beat];
+  const right=notesForPart(event,'right');
+  const notes=event.notes.filter(n=>n===note||!originalLeft.includes(n)||right.includes(n));
+  const replacement={...event,notes,leftNotes:note===null?[]:[note]};
+  if(event.noteDurations){
+   replacement.noteDurations=Object.fromEntries(notes.filter(n=>Object.hasOwn(event.noteDurations,n)).map(n=>[n,event.noteDurations[n]]));
+  }
+  return replacement;
+ });
+ if(!events.some(event=>event.notes.length))return null;
+ return {...score,events};
+}
+
 export function prepareScore(score,{part='all',range='all',bpm=score.bpm}={}){
  const start=range==='all'?0:Number(range),end=range==='all'?scoreEnd(score):Math.min(scoreEnd(score),start+score.meter*4);
  const events=score.events.filter(e=>e.beat>=start&&(range==='all'||e.beat<end)).map(e=>({...e,beat:e.beat-start,notes:notesForPart(e,part),duration:Math.min(e.duration,end-e.beat),noteDurations:e.noteDurations?Object.fromEntries(Object.entries(e.noteDurations).map(([n,d])=>[n,Math.min(d,end-e.beat)])):undefined}));

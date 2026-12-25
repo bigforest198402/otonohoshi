@@ -14,3 +14,38 @@
 @media(max-width:600px){.notation-mode .score-panel{padding:16px 10px 12px}.notation-heading{align-items:flex-start;gap:8px}.notation-heading h2{font-size:17px}.notation-heading .inline-label{font-size:9px}.notation-pages{gap:7px}.notation-pages>span:last-child{font-size:8px}.notation-mode .game-toolbar label{min-width:92px}.notation-legend{gap:8px;font-size:8px}.reading-feedback{font-size:11px}.performance-score>b{font-size:56px}.notation-mode .game-toolbar{top:0}}
 
 .yamaha-links{display:grid;gap:10px;margin:15px 0;padding-top:14px;border-top:1px solid var(--line)}.yamaha-links a{font-size:11px}.yamaha-links button{justify-self:start}.practice-side .notice{font-size:10px;line-height:1.9}
+.ensemble-panel{margin-bottom:12px;padding:12px 14px}
+.ensemble-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;font-size:13px}
+.ensemble-toolbar span,.ensemble-panel p{font-size:12px;color:var(--muted)}
+.ensemble-panel details{margin-top:8px}
+.ensemble-panel summary{cursor:pointer;font-size:12px;color:var(--forest)}
+.ensemble-choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(116px,1fr));gap:6px 12px}
+
+.timing-fine{margin:.75rem 0}
+.timing-fine summary{cursor:pointer;color:var(--ink);font-size:.9rem;font-weight:600;padding:.5rem 0}
+.timing-fine .button-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.timing-fine button{font-size:.78rem;padding:.5rem .25rem;min-height:44px}
+.practice-side [hidden]{display:none!important}
+
+#timingOverview summary{font-size:.9rem;padding:10px 0;color:var(--forest)}
+.timing-list{list-style:none;margin:0;padding:0 6px 0 0;max-height:52vh;overflow-y:auto;overscroll-behavior:contain;font-variant-numeric:tabular-nums}
+.timing-list li{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.7}
+.timing-list li:last-child{border:0}
+
+[hidden]{display:none!important}
+.profile-name{max-width:12ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.book-list{list-style:none;margin:12px 0 0;padding:0}
+.book-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.sheet-record{margin-top:16px}
+#bookPack,#backupImport{max-width:100%}
+#keyboard,.pkey{touch-action:none}
+@media (pointer:coarse){
+ button:not(.pkey),select,input[type=date],input[type=number],input[type=file]{min-height:44px}
+ .pkey{user-select:none;-webkit-user-select:none}
+ .mode-tabs,.game-toolbar{gap:8px}
+}
+@media (orientation:portrait) and (max-width:1100px){
+ .practice-layout{grid-template-columns:minmax(0,1fr)}
+ .practice-side{position:static}
+ .game-column,.practice-side,.card{min-width:0}
+}

@@ -91,7 +91,7 @@ export function renderNotation(model,page,{labels=false}={}){
   const at=beat=>{const m=geometry.find(m=>beat<m.end-EPS)||geometry.at(-1);return m.noteLeft+(m.noteRight-m.noteLeft)*Math.max(0,Math.min(1,(beat-m.start)/(m.end-m.start)));};
   let top=50;const staves=model.voices.map(voice=>{
    const items=voice.items.filter(item=>item.start>=system.start-EPS&&item.start<system.end-EPS);
-   const base=voice.clef==='bass'?25:37,ys=items.flatMap(item=>item.notes.map(n=>-(pitchStep(n,model.score)-base)*5));
+   const base=voice.clef==='bass'?25:37,ys=model.score.rhythmOnly?[]:items.flatMap(item=>item.notes.map(n=>-(pitchStep(n,model.score)-base)*5));
    const extraTop=Math.max(0,-Math.min(0,...ys)-40+14),staffTop=top+extraTop,bottom=staffTop+40;
    const low=Math.max(40,...ys),height=extraTop+Math.max(105,low+40+(labels?22:0));
    const result={...voice,items,top:staffTop,bottom,base};top+=height;return result;
@@ -100,20 +100,20 @@ export function renderNotation(model,page,{labels=false}={}){
   let svg=`<svg class="notation-system" viewBox="0 0 ${width} ${height}" role="img" aria-label="楽譜 ${page.page*2+systemIndex+1}段目。金色の線が今弾く位置です。" data-system-start="${system.start}" data-system-end="${system.end}"><g class="score-playhead" data-playhead style="display:none"><rect x="-9" y="28" width="18" height="${height-40}" rx="7"/><line x1="0" y1="24" x2="0" y2="${height-12}"/><path d="M-6 20L6 20L0 27Z"/></g>`;
   for(const m of geometry)svg+=`<text x="${m.left+5}" y="22" class="measure-number">${m.pickup?'はじめ':m.number}</text><rect class="beat-map" x="${m.noteLeft}" y="0" width="${m.noteRight-m.noteLeft}" height="0" data-from="${m.start}" data-to="${m.end}"/>`;
   for(const voice of staves){
-   for(let i=0;i<5;i++)svg+=`<line class="staff-line" x1="16" y1="${voice.top+i*10}" x2="${width-right}" y2="${voice.top+i*10}"/>`;
-   svg+=`<text class="music-symbol clef" x="20" y="${voice.clef==='bass'?voice.top+27:voice.top+43}" font-size="${voice.clef==='bass'?43:57}">${voice.clef==='bass'?'𝄢':'𝄞'}</text><text class="time-signature" x="66" y="${voice.top+17}">${model.score.meter}</text><text class="time-signature" x="66" y="${voice.top+37}">4</text>`;
+   for(let i=0;i<5;i++)if(!model.score.rhythmOnly||i===2)svg+=`<line class="staff-line" x1="16" y1="${voice.top+i*10}" x2="${width-right}" y2="${voice.top+i*10}"/>`;
+   svg+=`${model.score.rhythmOnly?'<text x="22" y="'+(voice.top+26)+'">リズム</text>':`<text class="music-symbol clef" x="20" y="${voice.clef==='bass'?voice.top+27:voice.top+43}" font-size="${voice.clef==='bass'?43:57}">${voice.clef==='bass'?'𝄢':'𝄞'}</text>`}<text class="time-signature" x="66" y="${voice.top+17}">${model.score.meter}</text><text class="time-signature" x="66" y="${voice.top+37}">4</text>`;
    for(const m of geometry)svg+=`<line class="bar-line" x1="${m.right}" y1="${voice.top}" x2="${m.right}" y2="${voice.bottom}"/>`;
    for(const item of voice.items){
     const x=item.wholeRest?(at(item.start)+at(item.end-EPS))/2:at(item.start),middle=voice.top+20;
     if(!item.notes.length){svg+=`<g class="notation-rest">${restSvg(x,middle,item)}${item.triplet?`<text class="triplet" x="${x}" y="${middle-25}">3</text>`:''}</g>`;continue;}
-    const noteYs=item.notes.map(n=>voice.bottom-(pitchStep(n,model.score)-voice.base)*5),stemDown=noteYs.reduce((a,n)=>a+n,0)/noteYs.length<middle;
+    const noteYs=item.notes.map(n=>model.score.rhythmOnly?middle:voice.bottom-(pitchStep(n,model.score)-voice.base)*5),stemDown=noteYs.reduce((a,n)=>a+n,0)/noteYs.length<middle;
     item.notes.forEach((note,noteIndex)=>{
      const y=noteYs[noteIndex],shift=noteIndex>0&&Math.abs(noteYs[noteIndex-1]-y)===5?(stemDown?-10:10):0,nx=x+shift;
      svg+=`<g class="notation-note" data-event="${item.eventIndex}" data-pitch="${note}" data-note-start="${item.start}" data-note-end="${item.end}"><ellipse class="note-glow" cx="${nx}" cy="${y}" rx="13" ry="12"/>`;
      if(y>voice.bottom)for(let ly=voice.bottom+10;ly<=y+1;ly+=10)svg+=`<line class="note-stroke" x1="${nx-11}" y1="${ly}" x2="${nx+11}" y2="${ly}"/>`;
      if(y<voice.top)for(let ly=voice.top-10;ly>=y-1;ly-=10)svg+=`<line class="note-stroke" x1="${nx-11}" y1="${ly}" x2="${nx+11}" y2="${ly}"/>`;
-     if([1,3,6,8,10].includes(note%12))svg+=`<text class="music-symbol accidental" x="${nx-21}" y="${y+5}">${usesFlatSpelling(note,model.score)?'♭':'♯'}</text>`;
-     svg+=`<ellipse class="note-head ${item.value>=2?'open':''}" cx="${nx}" cy="${y}" rx="6.5" ry="4.6" transform="rotate(-18 ${nx} ${y})"/>`;
+     if(!model.score.rhythmOnly&&[1,3,6,8,10].includes(note%12))svg+=`<text class="music-symbol accidental" x="${nx-21}" y="${y+5}">${usesFlatSpelling(note,model.score)?'♭':'♯'}</text>`;
+     svg+=model.score.rhythmOnly?`<path class="note-stroke" d="M${nx-6} ${y-5}l12 10m0-10l-12 10"/>`:`<ellipse class="note-head ${item.value>=2?'open':''}" cx="${nx}" cy="${y}" rx="6.5" ry="4.6" transform="rotate(-18 ${nx} ${y})"/>`;
      if(item.value<4){const stemX=nx+(stemDown?-6:6),tip=y+(stemDown?29:-29);svg+=`<line class="note-stroke" x1="${stemX}" y1="${y}" x2="${stemX}" y2="${tip}"/>`;
       if(item.value<1)for(let flag=0;flag<(item.value<.5?2:1);flag++)svg+=`<path class="note-stroke" d="M${stemX} ${tip+(stemDown?-flag*6:flag*6)}q13 ${stemDown?-8:8} 4 ${stemDown?-18:18}" fill="none"/>`;
      }
@@ -123,7 +123,7 @@ export function renderNotation(model,page,{labels=false}={}){
      svg+='</g>';
     });
     if(item.triplet)svg+=`<text class="triplet" x="${x}" y="${Math.min(...noteYs)-36}">3</text>`;
-    if(labels)svg+=`<text class="score-note-name" x="${x}" y="${voice.bottom+42}">${esc(item.notes.map(n=>preferredName(n,usesFlatSpelling(n,model.score))).join('・'))}</text>`;
+    if(labels&&!model.score.rhythmOnly)svg+=`<text class="score-note-name" x="${x}" y="${voice.bottom+42}">${esc(item.notes.map(n=>preferredName(n,usesFlatSpelling(n,model.score))).join('・'))}</text>`;
    }
   }
   if(staves.length===2)svg+=`<line class="bar-line" x1="16" x2="16" y1="${staves[0].top}" y2="${staves[1].bottom}"/>`;

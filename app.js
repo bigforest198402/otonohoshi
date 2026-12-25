@@ -1,159 +1,664 @@
 import {beatAtMediaTime,mediaTimeAtBeat,playbackStart} from './audio-timing.js';
-import {mediaFailure} from './media-errors.js';
-import {installLibrary,catalog,scores,originalIds,titleOf,noteName,noteFull,matchHomework,parseCustom,COURSE_URL,HOMEWORK_URL} from './data.js';
+import {catalog,scores,originalIds,titleOf,noteName,noteFull,matchHomework,parseCustom} from './data.js';
+import {scores as materialsScores,ensemblePresets as primaryEnsemblePresets,bookNames,spreadCount,
+ appScope,loadBooks,readPack,installBooks,deleteBook,installedBooks,bookImage} from './materials.js';
+import {MidiInput} from './midi-input.js';
+import {initialState,readBackup} from './backup.js';
+import {extractWindowsTimings,availableFileTimings,resolveTiming} from './timing-import.js';
+import {wirePwaControls,startPwa} from './pwa-status.js';
 import {PracticeEngine} from './engine.js';
-import {prepareScore,voiceEvents,notesForPart,preferredName,usesFlatSpelling} from './score-tools.js';
+import {prepareScore,voiceEvents,notesForPart,preferredName,usesFlatSpelling,leftHandChords,ensembleScore} from './score-tools.js';
 import {detectPitch} from './pitch.js';
 import {prepareNotation,notationPage,renderNotation} from './score-view.js';
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const KEY='otonohoshi.family.v1';
-function initial(){return {version:1,profile:'haru',profiles:{haru:{sessions:[],checks:{}},icchan:{sessions:[],checks:{}}},settings:{input:'touch',labels:true,fingers:true,autoHomework:false,goal:'先生と相談して選ぶ'},homework:null,custom:{}};}
-let state;try{state=JSON.parse(localStorage.getItem(KEY));if(state?.version!==1||!state.profiles?.haru||!state.profiles?.icchan)state=initial();}catch{state=initial();}
+const KEY='otonohoshi.pwa.state.v1:'+appScope;
+let state;
+try {
+ const saved=localStorage.getItem(KEY);
+ state=saved?readBackup(JSON.parse(saved),parseCustom):initialState();
+} catch {state=initialState();}
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(state));}catch{toast('保存容量が不足しています。おうちのひとへ → バックアップを保存してください。');}};
 const today=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(new Date());
-const child=()=>state.profile==='haru'?'プレイヤー1':'プレイヤー2';const profile=()=>state.profiles[state.profile];
-let page='home',libraryTab='1',filter='',activeId='b1-2',practiceMode=['wait','rhythm','score'].includes(state.settings.practiceMode)?state.settings.practiceMode:'wait',view='stars',speed=.8,part='all',range='all';
+const profile=()=>state.profiles[state.profile];
+const labelFor=id=>state.profiles[id].name||(id==='first'?'1人目':'2人目');
+const child=()=>labelFor(state.profile);
+let page='home',libraryTab='1',filter='',activeId='warmup',practiceMode=['wait','rhythm','score'].includes(state.settings.practiceMode)?state.settings.practiceMode:'wait',view='stars',speed=.8,part='all',range='all';
 let engine,raf,lastTick=0,feedbackUntil=0,feedbackText='',completedOnce=false,quiz=null,quizTimers=[],midi=null,mic=null,micFrame=0,inputEpoch=0,held=new Set(),pointerNotes=new Map(),context=null,notesPlaying=new Map(),heard='—',inputMessage='画面のけんばんで練習できます。',connected=false,resizeObserver;
-let audio=new Audio(),audioUrl=null,sourceType='none',bridgeReady=false,mediaReady=false,mediaPlaying=false,mediaTab=null,mediaWait=false,audioPlaying=false,previousWait=false,lastMetronome=-10,activeFrameUrl=null;
-let bridgeVersion='',bridgeCanOpen=false,bridgeAutoAlign=false,bridgeError='',mediaError='',bridgeCheckTimer,autoHomeworkRequested=false;
-const pendingCommands=new Map();let commandId=0;const channel='otonohoshi-bridge-v1';
+let audio=new Audio(),audioUrl=null,audioFilename='',sourceType='none',audioPlaying=false,lastMetronome=-10;
 let toastTimer;function toast(s){$('#toast').textContent=s;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),4000);}
 const stars=()=>profile().sessions.reduce((a,s)=>a+s.stars,0);
 function record(kind,title,data={}){profile().sessions.push({kind,title,date:today(),at:Date.now(),stars:data.stars??1,...data});if(profile().sessions.length>3000)profile().sessions.shift();save();updateTop();}
 function completedToday(id){return profile().sessions.some(s=>s.date===today()&&(s.id===id||s.kind===id));}
-function scoreFor(id){return scores[id]||state.custom[id];}
+function scoreFor(id){return scores[id]||materialsScores[id]||state.custom[id];}
 function flatSpelling(n){return page==='practice'&&usesFlatSpelling(n,scoreFor(activeId));}
 function displayNote(n){return preferredName(n,flatSpelling(n));}
 function displayNoteFull(n){return `${displayNote(n)}${Math.floor(n/12)-1}`;}
 function labelsVisible(){return page==='practice'&&practiceMode==='score'?!!state.settings.scoreLabels:state.settings.labels;}
-function updateTop(){$$('[data-profile]').forEach(b=>b.classList.toggle('selected',b.dataset.profile===state.profile));const chip=$('#inputChip');chip.textContent=`● ${connected?state.settings.input==='midi'?'MIDI せつぞく中':'マイク せつぞく中':'画面のけんばん'}`;chip.classList.toggle('connected',connected);}
+function updateTop(){
+ for (const button of $$('[data-profile]')) {
+  const selected=button.dataset.profile===state.profile;
+  button.classList.toggle('selected',selected);
+  button.setAttribute('aria-pressed',String(selected));
+  button.querySelector('.profile-name').textContent=labelFor(button.dataset.profile);
+ }
+ const chip=$('#inputChip');
+ chip.textContent=connected?(state.settings.input==='midi'?'● USB MIDI':'● マイク'):
+  state.settings.input==='midi'?'○ USB MIDIをつなぐ':state.settings.input==='mic'?'○ マイクをつなぐ':'● 画面のけんばん';
+ chip.classList.toggle('connected',connected);
+}
 function navigate(next){stopPractice();cancelQuiz();page=next;$$('[data-nav]').forEach(b=>b.classList.toggle('active',b.dataset.nav===next));$('#pageLabel').textContent=({home:'きょうのれんしゅう',library:'きょくをえらぶ',learn:'おとのぼうけん',record:'あつめたほし',settings:'おうちのひとへ',practice:'ほしをあつめよう',quiz:'おとのぼうけん',sheet:'きょうかしょでれんしゅう'})[next]||'';render();window.scrollTo(0,0);}
 $$('[data-nav]').forEach(b=>b.onclick=()=>navigate(b.dataset.nav));
-$$('[data-profile]').forEach(b=>b.onclick=()=>{stopPractice();cancelQuiz();state.profile=b.dataset.profile;save();updateTop();if(['practice','quiz','sheet'].includes(page))page='home';render();});
-$('#inputChip').onclick=()=>navigate('settings');
+$$('[data-profile]').forEach(b=>b.onclick=()=>{stopPractice();cancelQuiz();state.profile=b.dataset.profile;save();updateTop();if(['practice','quiz','sheet'].includes(page))navigate('home');else render();});
+$('#inputChip').onclick=connectFromPractice;
 function render(){if(page==='home')renderHome();else if(page==='library')renderLibrary();else if(page==='learn')renderLearn();else if(page==='record')renderRecord();else if(page==='settings')renderSettings();else if(page==='practice')renderPractice();else if(page==='sheet')renderSheet();else if(page==='quiz')renderQuiz();}
 function heading(title,sub='',right=''){return `<div class="page-heading"><div><span class="eyebrow">PIANO TIME · ${esc(child())}</span><h1>${title}</h1>${sub?`<p class="muted">${sub}</p>`:''}</div>${right}</div>`;}
 const forest=`<svg viewBox="0 0 480 270" aria-hidden="true"><g fill="#99b39a" opacity=".65"><circle cx="390" cy="74" r="43" fill="#e6dcb0"/><path d="M190 270Q300 126 490 195V280Z" fill="#426552"/><path d="M10 280Q130 163 340 267" fill="#365e50"/><path d="m342 244 37-105 40 105Zm64 20 38-138 46 138Z" fill="#698368"/><path d="m269 250 22-71 26 71Z" fill="#7b9575"/></g><g stroke="#c7cf9b" stroke-width="1" opacity=".3"><path d="m85 46 42 23 43-31 36 38 35-12" fill="none"/><circle cx="85" cy="46" r="2"/><circle cx="127" cy="69" r="2"/><circle cx="170" cy="38" r="2"/><circle cx="206" cy="76" r="2"/><circle cx="241" cy="64" r="2"/></g><g fill="#e6ce84"><path d="m260 66 3 9 9 3-9 3-3 9-3-9-9-3 9-3Z"/><path d="m440 42 2 6 7 2-7 2-2 7-2-7-7-2 7-2Z"/><circle cx="321" cy="32" r="2"/><circle cx="306" cy="121" r="2"/><circle cx="173" cy="130" r="2"/></g><g transform="translate(237 165)"><ellipse cx="34" cy="75" rx="39" ry="10" fill="#193d36" opacity=".6"/><path d="M10 44Q-7 22 5 3L25 18Q37 11 49 19L66 3Q82 25 61 47Q75 82 38 83Q-1 82 10 44Z" fill="#d2b98d"/><path d="M16 58Q37 43 57 59L58 79H15Z" fill="#e6d9b6"/><ellipse cx="27" cy="35" rx="2" ry="3" fill="#314c3b"/><ellipse cx="47" cy="35" rx="2" ry="3" fill="#314c3b"/><path d="m34 43 3 3 3-3" stroke="#6b7956" fill="none"/><path d="M61 65Q92 70 88 46" stroke="#d2b98d" stroke-width="13" fill="none" stroke-linecap="round"/></g><g transform="translate(130 210) rotate(-12)"><rect width="115" height="36" rx="7" fill="#b7c7aa"/><g fill="#f2efda"><rect x="5" y="4" width="13" height="27" rx="2"/><rect x="20" y="4" width="13" height="27" rx="2"/><rect x="35" y="4" width="13" height="27" rx="2"/><rect x="50" y="4" width="13" height="27" rx="2"/><rect x="65" y="4" width="13" height="27" rx="2"/><rect x="80" y="4" width="13" height="27" rx="2"/><rect x="95" y="4" width="13" height="27" rx="2"/></g><path d="M15 4h7v16h-7Zm15 0h7v16h-7Zm30 0h7v16h-7Zm15 0h7v16h-7Zm15 0h7v16h-7Z" fill="#365449"/></g></svg>`;
 function taskRow(number,icon,title,sub,id,tag=''){return `<div class="task"><span class="task-number">${completedToday(id)?'✓':number}</span><span class="task-art">${icon}</span><div class="task-info"><h3>${esc(title)}${tag?`<span class="tag">${tag}</span>`:''}</h3><small>${esc(sub)}</small></div><button data-action="${id}" aria-label="${esc(title)}をはじめる">→</button></div>`;}
 function hwFresh(){if(!state.homework)return false;return Date.now()-new Date(state.homework.lessonDate+'T00:00:00+09:00').getTime()<15*86400000;}
-function homeworkSongs(){return state.homework?matchHomework(state.homework.text).filter(s=>state.homework.book?s.book===state.homework.book:true):[];}
-function renderHome(){const sessions=profile().sessions,done=sessions.filter(s=>s.date===today()).length,days=new Set(sessions.map(s=>s.date)),hw=homeworkSongs(),recommended=hw.find(s=>scoreFor(s.id))?.id||'b1-2';
- $('#main').innerHTML=heading(`${esc(child())}、こんにちは。`,'きょうは、どんな音にあえるかな。',`<span class="date">${new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'long',day:'numeric',weekday:'short'}).format(new Date())}</span>`)+`<section class="hero"><div class="hero-content"><span class="eyebrow">A LITTLE NOTE, A LITTLE STAR</span><h2>きょうも、ひとつずつ。<br>音のぼうけんに<span class="mobile-break"></span> でかけよう。</h2><p>じょうずにできても、まちがえても。<br>ピアノにむかった きみのじかんが、星になるよ。</p><button class="primary" data-start="${recommended}">▶　ほしをあつめにいく</button></div><span class="hero-badge">✧ 1日 5〜10分から</span>${forest}</section><section class="stats"><div class="stat"><span class="stat-icon">☆</span><div><b>${stars()}<small>こ</small></b><span class="label">あつめた ほし</span></div></div><div class="stat"><span class="stat-icon">♧</span><div><b>${days.size}<small>にち</small></b><span class="label">ピアノに むかった日</span></div></div><div class="stat"><span class="stat-icon">✓</span><div><b>${Math.min(3,done)}<small>/ 3 こ</small></b><span class="label">きょうの ちいさな一歩</span></div></div></section><div class="two-col"><section><div class="section-title"><h2>きょうの おすすめ</h2><button class="text-button" id="allSongs">きょくをえらぶ ↗</button></div><p class="section-sub">まずは ゆっくり。できたら、つぎの一歩へ。</p>${hw.length?hw.slice(0,1).map((s,i)=>taskRow(`0${i+1}`,'♬',s.title,`プレジュニア${s.book} · p.${s.page} · ${scoreFor(s.id)?'星でも練習できるよ':'きょうかしょで練習'}`,s.id,'しゅくだい')).join(''):taskRow('01','♬','だいすきなパン','プレジュニア1 · p.8 · 正しい音まで待つ','b1-2','ほしあつめ')}${taskRow('02','♮','おんぷを よんでみよう','1分 · 5つのおんぷを見つけよう','reading')}${taskRow('03','♫','きいて、まねしてみよう','1分 · おなじ音をさがそう','ear')}<div class="homework-banner"><b>▤</b><span>${state.homework?`${esc(state.homework.lessonDate)}の宿題 ${hwFresh()?'':'（日付を確認してください）'}`:'ヤマハの しゅくだいを つなげよう'}</span><button id="hwSetup">${state.homework?'みる':'おうちのひとへ →'}</button></div></section><aside><div class="section-title"><h2>ピアノの 小さなヒント</h2><span>✧</span></div><div class="card tip-card"><span class="eyebrow">TODAY’S LITTLE TIP</span><h3>音のなまえを うたってから、<br>ひいてみよう。</h3><p>「ド・レ・ミ」と声に出すと、耳と指がつながります。星の上の楽譜も、ときどき見てみてね。</p><div class="tip-note">✿ 「できたね」のひとことで、つぎの一歩に。</div></div><div class="card" style="margin-top:15px"><h3 style="font-size:12px">こんしゅうの あしあと</h3>${weekView(days)}</div></aside></div>`;
+function homeworkSongs(){return state.homework?matchHomework(state.homework.text,state.homework.book):[];}
+function renderHome(){const sessions=profile().sessions,done=sessions.filter(s=>s.date===today()).length,days=new Set(sessions.map(s=>s.date)),hw=homeworkSongs(),recommended=hw.find(s=>scoreFor(s.id))?.id||catalog.find(s=>scoreFor(s.id))?.id||'warmup';
+ $('#main').innerHTML=heading(`${esc(child())}、こんにちは。`,'きょうは、どんな音にあえるかな。',`<span class="date">${new Intl.DateTimeFormat('ja-JP',{timeZone:'Asia/Tokyo',month:'long',day:'numeric',weekday:'short'}).format(new Date())}</span>`)+`<section class="hero"><div class="hero-content"><span class="eyebrow">A LITTLE NOTE, A LITTLE STAR</span><h2>きょうも、ひとつずつ。<br>音のぼうけんに<span class="mobile-break"></span> でかけよう。</h2><p>じょうずにできても、まちがえても。<br>ピアノにむかった きみのじかんが、星になるよ。</p><button class="primary" data-start="${recommended}" data-stars>▶　ほしをあつめにいく</button></div><span class="hero-badge">✧ 1日 5〜10分から</span>${forest}</section><section class="stats"><div class="stat"><span class="stat-icon">☆</span><div><b>${stars()}<small>こ</small></b><span class="label">あつめた ほし</span></div></div><div class="stat"><span class="stat-icon">♧</span><div><b>${days.size}<small>にち</small></b><span class="label">ピアノに むかった日</span></div></div><div class="stat"><span class="stat-icon">✓</span><div><b>${Math.min(3,done)}<small>/ 3 こ</small></b><span class="label">きょうの ちいさな一歩</span></div></div></section><div class="two-col"><section><div class="section-title"><h2>きょうの おすすめ</h2><button class="text-button" id="allSongs">きょくをえらぶ ↗</button></div><p class="section-sub">まずは ゆっくり。できたら、つぎの一歩へ。</p>${hw.length?hw.slice(0,1).map((s,i)=>taskRow(`0${i+1}`,'♬',s.title,`${bookNames[s.book]} · p.${s.page} · ${scoreFor(s.id)?'星でも練習できるよ':'きょうかしょで練習'}`,s.id,'しゅくだい')).join(''):taskRow('01','♬',titleOf(recommended),'正しい音まで待つ',recommended,'ほしあつめ')}${taskRow('02','♮','おんぷを よんでみよう','1分 · 5つのおんぷを見つけよう','reading')}${taskRow('03','♫','きいて、まねしてみよう','1分 · おなじ音をさがそう','ear')}<div class="homework-banner"><b>▤</b><span>${state.homework?`${esc(state.homework.lessonDate)}の宿題 ${hwFresh()?'':'（日付を確認してください）'}`:'しゅくだいを みる'}</span><button id="hwSetup">${state.homework?'みる':'おうちのひとへ →'}</button></div></section><aside><div class="section-title"><h2>ピアノの 小さなヒント</h2><span>✧</span></div><div class="card tip-card"><span class="eyebrow">TODAY’S LITTLE TIP</span><h3>音のなまえを うたってから、<br>ひいてみよう。</h3><p>「ド・レ・ミ」と声に出すと、耳と指がつながります。星の上の楽譜も、ときどき見てみてね。</p><div class="tip-note">✿ 「できたね」のひとことで、つぎの一歩に。</div></div><div class="card" style="margin-top:15px"><h3 style="font-size:12px">こんしゅうの あしあと</h3>${weekView(days)}</div></aside></div>`;
  if(state.homework){const box=document.createElement('section');box.className='card homework-list';box.innerHTML='<div class="section-title"><h2>こんしゅうの しゅくだい</h2><span class="pill">'+esc(state.homework.lessonDate)+'</span></div><p class="muted">先生のことばを見ながら、ひとつずつ。終えたらチェックしよう。</p>'+state.homework.text.split(/\n/).filter(t=>t.trim()).map((line,i)=>'<label class="work-check"><input type="checkbox" data-work="'+i+'" '+(profile().checks['hw-'+state.homework.lessonDate+'-'+i]?'checked':'')+'><span>'+esc(line)+'</span></label>').join('');$('#main').append(box);$$('[data-work]').forEach(b=>b.onchange=()=>{profile().checks['hw-'+state.homework.lessonDate+'-'+b.dataset.work]=b.checked;save();});}$('#allSongs').onclick=()=>navigate('library');$('#hwSetup').onclick=()=>navigate('settings');bindStarts();bindActions();}
 function weekView(days){const now=new Date(today()+'T12:00:00+09:00'),weekday=(now.getUTCDay()+6)%7;return `<div class="week">${Array.from({length:7},(_,i)=>{const d=new Date(now);d.setUTCDate(d.getUTCDate()-weekday+i);const key=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Tokyo'}).format(d);return `<div class="day ${days.has(key)?'done':''} ${key===today()?'today':''}">${['月','火','水','木','金','土','日'][i]}<b>${days.has(key)?'✦':'·'}</b></div>`;}).join('')}</div>`;}
-function bindStarts(){$$('[data-start]').forEach(b=>b.onclick=()=>openSong(b.dataset.start));}
+function bindStarts(){$$('[data-start]').forEach(b=>b.onclick=()=>openSong(b.dataset.start,{showStars:b.hasAttribute('data-stars')}));}
 function bindActions(){$$('[data-action]').forEach(b=>b.onclick=()=>{const id=b.dataset.action;if(['reading','ear','rhythm'].includes(id))startQuiz(id);else openSong(id);});}
-function renderLibrary(){$('#main').innerHTML=heading('きょうは、なにを ひこう？','教科書と、ちいさな基礎れんしゅう。')+`<div class="tabs">${[['1','プレジュニア 1'],['2','プレジュニア 2'],['original','きほんのれんしゅう']].map(([id,t])=>`<button data-tab="${id}" class="${libraryTab===id?'active':''}">${t}</button>`).join('')}<input id="songSearch" class="search" aria-label="曲をさがす" placeholder="きょくを さがす" value="${esc(filter)}"></div><div id="songGrid" class="library-grid"></div><p class="muted" style="margin-top:20px">すべての曲で星集めと、楽譜を見て弾く採点練習ができます。歌は旋律、アンサンブルは表示されたパートなど、各曲の練習内容をご確認ください。</p>`;renderSongGrid();$$('[data-tab]').forEach(b=>b.onclick=()=>{libraryTab=b.dataset.tab;renderLibrary();});$('#songSearch').oninput=e=>{filter=e.target.value;renderSongGrid();};}
-function renderSongGrid(){const list=libraryTab==='original'?originalIds.map(id=>({id,title:titleOf(id),kind:'きほん',page:null})):catalog.filter(s=>s.book===+libraryTab);const found=list.filter(s=>s.title.includes(filter));$('#songGrid').innerHTML=found.length?found.map((s,i)=>`<article class="song-card"><div class="song-cover">${['♬','♮','♫','☆'][i%4]}</div><h3>${esc(s.title)}</h3><p>${s.page?`p.${s.page} · `:''}${esc(s.kind)} ${scoreFor(s.id)?'　★ 星あつめ対応':''}</p><button data-start="${s.id}">${scoreFor(s.id)?'ほしを あつめる →':'きょうかしょで れんしゅう →'}</button></article>`).join(''):'<p class="empty">そのきょくは みつからなかったよ。</p>';bindStarts();}
+
+function renderSongGrid(){const list=libraryTab==='original'?originalIds.map(id=>({id,title:titleOf(id),kind:'きほん',page:null})):catalog.filter(s=>s.book===+libraryTab);const found=list.filter(s=>s.title.includes(filter));$('#songGrid').innerHTML=found.length?found.map((s,i)=>`<article class="song-card"><div class="song-cover">${['♬','♮','♫','☆'][i%4]}</div><h3>${esc(s.title)}</h3><p>${s.page?`p.${s.page} · `:''}${esc(s.kind)} ${scoreFor(s.id)?'　★ 星あつめ対応':''}</p><button data-start="${s.id}" ${scoreFor(s.id)?'data-stars':''}>${scoreFor(s.id)?'ほしを あつめる →':s.page?'きょうかしょで れんしゅう →':'きょうかしょで れんしゅう →'}</button></article>`).join(''):'<p class="empty">そのきょくは みつからなかったよ。</p>';bindStarts();}
 function renderLearn(){$('#main').innerHTML=heading('おとのぼうけん','「よむ」「きく」「リズム」。1分ずつ、音楽のちからを育てよう。')+`<div class="learn-grid"><article class="card learn-card"><span>♮</span><h2>おんぷの たからさがし</h2><p>五線譜を見て、おなじ音を見つけよう。ドレミのヒントは少しずつ卒業。</p><button class="primary" data-action="reading">よんでみる →</button></article><article class="card learn-card"><span>♫</span><h2>おみみの たんけん</h2><p>きこえた音を、けんばんでまねしてみよう。まずは1音から。</p><button class="primary" data-action="ear">きいてみる →</button></article><article class="card learn-card"><span>♩</span><h2>リズムの おさんぽ</h2><p>4つの拍をきいたら、ポン、ポン。おなじテンポでたたいてみよう。</p><button class="primary" data-action="rhythm">リズムであそぶ →</button></article><article class="card learn-card"><span>♧</span><h2>はっぴょうの じゅんび</h2><p>先生に教わった曲で練習。星の点数だけでなく、音をきく力や表現も大切に。</p><button id="gradeGo">じゅんびを みる →</button></article></div>`;bindActions();$('#gradeGo').onclick=()=>navigate('record');}
-function renderRecord(){const sessions=profile().sessions,performance=sessions.filter(s=>s.kind==='piano'),reads=sessions.filter(s=>s.kind==='reading'),ears=sessions.filter(s=>s.kind==='ear');$('#main').innerHTML=heading('あつめた星は、きみのちから。','くらべるのは、きのうの自分。ふたりの記録は別々に残ります。')+`<div class="card"><div class="section-title"><h2>${esc(child())}の 星のびん</h2><b>${stars()} こ</b></div><div class="stars-jar">${'✦'.repeat(Math.min(stars(),50))||'☆　☆　☆'}</div><p class="muted">練習をひとつ終えたら1つ。通してひけたら、もうひとつ。</p><div class="badge-grid">${[[sessions.length>=1,'🌱','はじめの一歩'],[new Set(sessions.map(s=>s.date)).size>=3,'🌿','3日のおと'],[reads.length>=3,'♮','おんぷとなかよし'],[ears.length>=3,'♫','おみみのたんけん'],[performance.some(s=>s.mode!=='wait'&&s.accuracy>=85),'★','とおしてひけた']].map(([ok,icon,title])=>`<div class="badge-item ${ok?'':'locked'}"><b>${icon}</b>${title}</div>`).join('')}</div></div><section class="card" style="margin-top:20px"><span class="eyebrow">READY FOR YOUR NEXT STEP</span><h2>先生と決める、つぎの目標</h2><p class="muted">目標：${esc(state.settings.goal)}。受験級・試験の種類・課題曲は先生に確認して設定してください。</p><div class="readiness"><div><b>${performance.length} 回</b>曲のれんしゅう</div><div><b>${reads.length} 回</b>おんぷを読む</div><div><b>${ears.length} 回</b>きいてまねる</div></div><div class="checklist">${[['posture','姿勢と、まるい手でひけた'],['sing','音のなまえをうたってからひけた'],['steady','止まらず、最後までひけた'],['expression','強弱や音のつながりを意識できた']].map(([id,t])=>`<label><input type="checkbox" data-check="${id}" ${profile().checks[id]?'checked':''}>${t}</label>`).join('')}</div><p class="muted">この記録は家庭練習の目安です。音の強弱、指使い、姿勢や音楽表現はおうちの人・先生と確認します。</p><a class="sources" href="https://www.yamaha-mf.or.jp/grade/" target="_blank" rel="noopener">ヤマハのグレード公式案内 ↗</a></section><section class="card" style="margin-top:20px"><h2>れんしゅうの あしあと</h2>${sessions.length?sessions.slice(-20).reverse().map(s=>`<div class="journal-row"><small>${esc(s.date)}</small><span><b>${esc(s.title)}</b><br><small>${s.kind==='piano'?`${s.mode==='score'?'楽譜で弾く':s.mode==='wait'?'待つ練習':'通す練習'} · ${s.mode==='score'&&Number.isFinite(s.score)?s.score+'点':s.accuracy+'%'} · ${s.input==='touch'?'画面':s.input==='midi'?'MIDI':'マイク'}`:s.kind==='manual'?'おうちの人と確認して記録':'基礎れんしゅう'}</small></span><b style="color:#bc963d">+${s.stars} ✦</b></div>`).join(''):'<p class="empty">はじめの星を、あつめにいこう。</p>'}</section>`;$$('[data-check]').forEach(b=>b.onchange=()=>{profile().checks[b.dataset.check]=b.checked;save();});}
-function renderSettings(){$('#main').innerHTML=heading('おうちのひとへ','入力と教材をつなぐと、いつものピアノが練習の舞台になります。')+`<div class="settings-grid"><section class="card"><h2>① ピアノをつなぐ</h2><label class="field">弾き方<select id="inputMode"><option value="touch">画面をタッチ / パソコンのキー</option><option value="midi">USB MIDI · 電子ピアノ（和音対応）</option><option value="mic">マイク · 単音だけ</option></select></label><div class="button-row"><button class="primary" id="connectInput">入力を接続</button><button id="disconnectInput">切断</button></div><p class="status" id="inputStatus" role="status">${esc(inputMessage)}</p><p>弾いた音：<b id="heard">${esc(heard)}</b></p><p>USB MIDIはWindowsのEdge／Chromeを推奨します。ピアノのUSB TO HOSTとパソコンを接続してください。FireのSilkはMIDIが使えない場合があり、画面入力・対応時のみマイクを使えます。</p><p>マイクは単音のみ。音源や端末の音を誤判定しないよう、マイク中は伴奏・お手本・タッチ音を消します。解析は端末内で行い、録音・送信しません。</p><label class="inline-label"><input id="labelSetting" type="checkbox" ${state.settings.labels?'checked':''}>けんばんと楽譜にドレミを表示</label><label class="inline-label"><input id="fingerSetting" type="checkbox" ${state.settings.fingers?'checked':''}>指の番号を表示（先生の指示を優先）</label></section><section class="card"><h2>② ヤマハの宿題</h2><p>ログインしたヤマハの「最新の宿題」を読み取り、曲名が一致するものをおすすめに表示します。教室への提出や「確認済み」の変更はしません。</p><div class="button-row"><button id="syncHomework" class="primary">宿題を更新</button><button id="probeHelper">連携を再確認</button><button id="openHomework">ヤマハを開く ↗</button></div><p class="status" id="bridgeStatus">${esc(helperStatusText())}</p><label class="inline-label"><input id="autoHomework" type="checkbox" ${state.settings.autoHomework?'checked':''}>アプリ起動時に宿題を更新する（Windows連携ヘルパー）</label><p class="notice">${state.homework?`レッスン日：${esc(state.homework.lessonDate)}<br>取得：${new Date(state.homework.fetchedAt).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ／ ${esc(state.homework.source||'手動')}${hwFresh()?'':'<br>2週間以上前の宿題です。ヤマハで最新を確認してください。'}`:'まだ宿題を取り込んでいません。'}</p>${state.homework?`<details><summary>取り込んだ宿題を見る</summary><div class="homework-raw">${esc(state.homework.text)}</div></details>`:''}<details><summary>文章を貼り付けて取り込む（Fireでも使えます）</summary><label class="field">レッスン日<input type="date" id="homeworkDate" value="${esc(state.homework?.lessonDate||today())}"></label><label class="field">教科書<select id="homeworkBook"><option value="2">プレジュニア2</option><option value="1">プレジュニア1</option><option value="0">両方・指定しない</option></select></label><label class="field">宿題本文<textarea id="homeworkText" rows="5" placeholder="先生からの宿題をここに貼り付け"></textarea></label><button id="importHomework">宿題を保存</button></details></section><section class="card"><h2>③ 手元の教科書を表示する</h2><p>同梱の「教科書ライブラリ.pianobook」を選ぶと、プレジュニア1・2の楽譜を各曲の画面に表示します。選んだデータはこの端末のブラウザー内に保存します。</p><label class="field">教材パック<input type="file" id="bookImport" accept=".pianobook,.json"></label><div id="localBookButton"></div><p class="status" id="bookStatus">${bookCount?`${bookCount} 見開きを保存済み`:'教科書の画像は未登録です。紙の教科書でも練習できます。'}</p><p>ほかの端末でも、その端末で同じファイルを取り込んでください。楽譜画像・音源は公開サイトやGitHubへアップロードしません。</p><div class="notice">教科書で練習するには、GitHub版の教材パックを取り込んでください。取り込み済みの練習譜面は ${catalog.filter(song=>scoreFor(song.id)).length} 曲です。</div><button id="showPreloadedSongs" class="soft">登録済みの曲を見る →</button></section><section class="card"><h2>④ 連携ヘルパー・端末</h2><p>WindowsのChrome／Edgeでは、同梱の拡張機能で宿題の自動読み取りと音源の再生・停止をつなげられます。</p><p>Windowsでヤマハと連携する場合は、端末用のGitHub版ヘルパーを使用します。</p><details><summary>Windowsの設定手順</summary><ol><li>端末用の「おとのほし_GitHub用_端末専用」フォルダーを用意します。</li><li>Chromeの拡張機能管理（chrome://extensions）またはEdge（edge://extensions）でデベロッパーモードをオンにします。</li><li>「パッケージ化されていない拡張機能を読み込む」で展開したフォルダーを選びます。</li><li>このアプリとヤマハを同じブラウザーで開き、ヤマハにログインします。</li><li>「宿題を更新」で最新の宿題を取得します。</li></ol><p>ヘルパーが扱うのは指定のヤマハ教室・教材と、このアプリの画面です。パスワードやCookieを読み取りません。FireのSilkでは拡張機能を使わず、宿題を貼り付けてください。</p></details><label class="field">先生と決めた目標<input type="text" id="goal" maxlength="150" value="${esc(state.settings.goal)}"></label><button id="saveGoal">目標を保存</button><details><summary>Windows・Fireで使う</summary><p>Windowsは「起動.cmd」をダブルクリック。Web版はWindowsでもFireのSilkでも開けます。WindowsのEdgeでは「アプリとしてインストール」、Fireではブックマークで起動できます。初回読込後は基本練習をオフラインでも使えます。ヤマハの音源・宿題にはネットとログインが必要です。</p><p>記録はこのブラウザー・この端末だけに保存します。端末間で移すには、下のバックアップを利用してください。音源ファイルは毎回選び直します。</p></details><div class="backup"><button id="exportBackup">記録のバックアップ ↧</button><label class="field" style="margin-top:12px">別端末の記録を読み込む<input id="backupImport" type="file" accept=".json"></label></div></section></div>`;
- if(['localhost','127.0.0.1'].includes(location.hostname)&&!bookCount){$('#localBookButton').innerHTML='<button id="localBooks" class="soft">ローカル版の教材を取り込む</button>';$('#localBooks').onclick=async()=>{try{$('#localBooks').disabled=true;$('#bookStatus').textContent='教科書を取り込んでいます…';const r=await fetch('./教科書ライブラリ.pianobook');if(!r.ok)throw Error('教材パックが見つかりません。ファイルから選んでください。');const pack=await r.json();await storeBooks(pack.pages);renderSettings();toast('教科書を保存しました。');}catch(e){toast(e.message);if($('#localBooks'))$('#localBooks').disabled=false;}};}$('#inputMode').value=state.settings.input;$('#inputMode').onchange=e=>{disconnectInput();state.settings.input=e.target.value;save();inputMessage='入力を選びました。接続ボタンを押してください。';if(state.settings.input==='mic'){sourceType='none';audio.pause();sendMedia('pause').catch(()=>{});}renderSettings();updateTop();};$('#connectInput').onclick=connectInput;$('#disconnectInput').onclick=()=>{disconnectInput();renderSettings();};$('#labelSetting').onchange=e=>{state.settings.labels=e.target.checked;save();};$('#fingerSetting').onchange=e=>{state.settings.fingers=e.target.checked;save();};$('#probeHelper').onclick=probeHelper;$('#syncHomework').onclick=refreshHomework;$('#openHomework').onclick=()=>window.open(HOMEWORK_URL,'yamaha-homework','width=620,height=780');$('#autoHomework').onchange=e=>{state.settings.autoHomework=e.target.checked;save();};$('#importHomework').onclick=()=>{const text=$('#homeworkText').value.trim(),date=$('#homeworkDate').value;if(!text||!date)return toast('宿題の本文とレッスン日を入力してください。');setHomework({text,lessonDate:date,book:+$('#homeworkBook').value,source:'手動で貼り付け'});renderSettings();};$('#bookImport').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{if(f.size>90e6)throw Error('ファイルが大きすぎます。');const pack=JSON.parse(await f.text());if(pack.type!=='otonohoshi-books-v1'||!Array.isArray(pack.pages)||pack.pages.length>80)throw Error('教材パックの形式が違います。');for(const p of pack.pages){if(!['1','2'].includes(String(p.book))||!Number.isInteger(p.spread)||!/^data:image\/(?:webp|png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(p.image))throw Error('教材パックの内容を確認してください。');}installLibrary(pack.library);await storeBooks(pack.pages);toast('教材をこの端末に保存しました。');renderSettings();}catch(e){toast(e.message);}};$('#showPreloadedSongs').onclick=()=>navigate('library');$('#saveGoal').onclick=()=>{state.settings.goal=$('#goal').value;save();toast('目標を保存しました。');};$('#exportBackup').onclick=()=>download(JSON.stringify(state,null,2),'おとのほしの記録.json','application/json');$('#backupImport').onchange=importBackup;}
+function renderRecord(){const sessions=profile().sessions,performance=sessions.filter(s=>s.kind==='piano'),reads=sessions.filter(s=>s.kind==='reading'),ears=sessions.filter(s=>s.kind==='ear');$('#main').innerHTML=heading('あつめた星は、きみのちから。','くらべるのは、きのうの自分。ふたりの記録は別々に残ります。')+`<div class="card"><div class="section-title"><h2>${esc(child())}の 星のびん</h2><b>${stars()} こ</b></div><div class="stars-jar">${'✦'.repeat(Math.min(stars(),50))||'☆　☆　☆'}</div><p class="muted">練習をひとつ終えたら1つ。通してひけたら、もうひとつ。</p><div class="badge-grid">${[[sessions.length>=1,'🌱','はじめの一歩'],[new Set(sessions.map(s=>s.date)).size>=3,'🌿','3日のおと'],[reads.length>=3,'♮','おんぷとなかよし'],[ears.length>=3,'♫','おみみのたんけん'],[performance.some(s=>s.mode!=='wait'&&s.accuracy>=85),'★','とおしてひけた']].map(([ok,icon,title])=>`<div class="badge-item ${ok?'':'locked'}"><b>${icon}</b>${title}</div>`).join('')}</div></div><section class="card" style="margin-top:20px"><span class="eyebrow">READY FOR YOUR NEXT STEP</span><h2>先生と決める、つぎの目標</h2><p class="muted">目標：${esc(state.settings.goal)}。受験級・試験の種類・課題曲は先生に確認して設定してください。</p><div class="readiness"><div><b>${performance.length} 回</b>曲のれんしゅう</div><div><b>${reads.length} 回</b>おんぷを読む</div><div><b>${ears.length} 回</b>きいてまねる</div></div><div class="checklist">${[['posture','姿勢と、まるい手でひけた'],['sing','音のなまえをうたってからひけた'],['steady','止まらず、最後までひけた'],['expression','強弱や音のつながりを意識できた']].map(([id,t])=>`<label><input type="checkbox" data-check="${id}" ${profile().checks[id]?'checked':''}>${t}</label>`).join('')}</div><p class="muted">この記録は家庭練習の目安です。音の強弱、指使い、姿勢や音楽表現はおうちの人・先生と確認します。</p><a class="sources" href="https://www.yamaha-mf.or.jp/grade/" target="_blank" rel="noopener">ヤマハのグレード公式案内 ↗</a></section><section class="card" style="margin-top:20px"><h2>れんしゅうの あしあと</h2>${sessions.length?sessions.slice(-20).reverse().map(s=>`<div class="journal-row"><small>${esc(s.date)}</small><span><b>${esc(s.title)}</b><br><small>${s.kind==='piano'?`${s.mode==='score'?'楽譜で弾く':s.mode==='wait'?'待つ練習':'通す練習'} · ${Number.isFinite(s.mode==='wait'?s.pitchScore:s.score)?(s.mode==='wait'?s.pitchScore:s.score)+'点':s.accuracy+'%'} · ${s.input==='touch'?'画面':s.input==='midi'?'MIDI':'マイク'}`:s.kind==='manual'?'おうちの人と確認して記録':'基礎れんしゅう'}</small></span><b style="color:#bc963d">+${s.stars} ✦</b></div>`).join(''):'<p class="empty">はじめの星を、あつめにいこう。</p>'}</section>`;$$('[data-check]').forEach(b=>b.onchange=()=>{profile().checks[b.dataset.check]=b.checked;save();});}
+let materialsBusy=false;
+
+function renderSettings(){
+ const installed=installedBooks();
+ const profiles=['first','second'];
+ const timingCount=Object.keys(state.settings.windowsTimings??{}).length;
+ $('#main').innerHTML=heading('おうちのひとへ')+`<div class="settings-grid">
+  <section class="card">
+   <h2>ピアノをつなぐ</h2>
+   <label class="field">弾き方<select id="inputMode">
+    <option value="touch">画面のけんばん</option>
+    <option value="midi">USB MIDI（和音対応）</option>
+    <option value="mic">マイク（単音）</option>
+   </select></label>
+   <div class="button-row"><button class="primary" id="connectInput">入力を接続</button><button id="disconnectInput">切断</button></div>
+   <p class="status" id="inputStatus" role="status">${esc(inputMessage)}</p>
+   <p>弾いた音 <b id="heard">${esc(heard)}</b></p>
+   <p>ピアノの USB TO HOST をデータ通信対応のケーブルでつなぎ、ChromeでMIDIを許可してください。</p>
+  </section>
+  <section class="card">
+   <h2>教材パック</h2>
+   <p>Google ドライブや端末のファイルから、Android用の教材パックを選びます。取り込んだ教材は差し替えまでこの端末に保存します。</p>
+   <label class="field">教材パックを選ぶ<input type="file" id="bookPack"></label>
+   <p class="status" id="bookStatus" role="status">${installed.length?installed.length+'巻を保存済み':'教科書は未登録です。基礎れんしゅうはすぐに使えます。'}</p>
+   <ul class="book-list">${installed.map(book=>`<li><span><strong>${esc(bookNames[book.number])}</strong><br><small>版 ${book.revision} · 採点 ${book.scores}件 · 画像 ${book.pages}枚</small></span><button type="button" data-delete-book="${book.number}">削除</button></li>`).join('')}</ul>
+  </section>
+  <section class="card">
+   <h2>ホーム画面・オフライン</h2>
+   <p id="offlineStatus" class="status" role="status"></p>
+   <p>Chromeのメニューから「ホーム画面に追加」を選べます。</p>
+   <div class="button-row"><button id="installPwa" hidden>アプリをインストール</button><button id="checkUpdate">更新を確認</button><button id="updatePwa" class="primary" hidden>更新して開き直す</button></div>
+  </section>
+  <section class="card">
+   <h2>練習するひと・記録</h2>
+   ${profiles.map((id,i)=>`<label class="field">${i+1}人目の表示名<input type="text" id="name-${id}" maxlength="24" value="${esc(state.profiles[id].name??'')}" placeholder="${i+1}人目"></label>`).join('')}
+   <label class="field">練習の目標<input id="goal" maxlength="120" value="${esc(state.settings.goal)}"></label>
+   <button id="saveProfiles">名前と目標を保存</button>
+   <div class="backup"><button id="exportBackup">練習記録・設定を保存</button>
+   <label class="field">バックアップから復元<input id="backupImport" type="file" accept=".json,application/json"></label>
+   <p>教材画像と採点データは、教材パックから取り込めます。</p></div>
+  </section>
+  <section class="card">
+   <h2>Windowsの音源調整</h2>
+   <p>Windows版の「おとのほしの記録.json」から、曲ごとに保存した開始位置とBPMを読み込みます。</p>
+   <label class="field">音源調整だけを取り込む<input id="windowsTimingImport" type="file" accept=".json,application/json"></label>
+   <p id="windowsTimingStatus" class="status" role="status">${timingCount?timingCount+'件の設定を取り込み済み':'取り込んだ設定はありません。'}</p>
+   <label class="inline-label"><input id="windowsFirstRecording" type="checkbox" ${state.settings.useWindowsFirstRecording?'checked':''}>
+    一番上のヤマハ音源と同じ録音ファイルを使う</label>
+   <p>オンにすると、ファイル用の設定がない曲では、一番上の音源用の調整を使います。別の録音の場合は、曲の画面で切り替えてください。</p>
+  </section>
+  <section class="card">
+   <h2>宿題メモ</h2>
+   <p>保護者が確認した宿題を貼り付けられます。この端末に保存し、教材と照合しておすすめに表示します。</p>
+   <label class="field">日付<input id="homeworkDate" type="date" value="${esc(state.homework?.lessonDate??today())}"></label>
+   <label class="field">教材<select id="homeworkBook"><option value="0">すべて</option>${Object.entries(bookNames).map(([id,name])=>`<option value="${id}">${esc(name)}</option>`).join('')}</select></label>
+   <label class="field">宿題<textarea id="homeworkText" maxlength="40000" rows="4">${esc(state.homework?.text)}</textarea></label>
+   <button id="importHomework">この端末に保存</button>
+  </section>
+ </div>`;
+ $('#inputMode').value=state.settings.input;
+ $('#inputMode').onchange=event=>{
+  disconnectInput();
+  state.settings.input=event.target.value;
+  inputMessage='「入力を接続」を押してください。';
+  save();updateTop();updateInputStatus();
+ };
+ $('#connectInput').onclick=()=>connectInput();
+ $('#disconnectInput').onclick=disconnectInput;
+ $('#bookPack').onchange=async event=>{
+  const file=event.target.files[0];
+  if (!file || materialsBusy) return;
+  setMaterialControls(true);
+  try {
+   const parsed=await readPack(file);
+   const existing=installedBooks();
+   const duplicates=parsed.filter(book=>existing.some(saved=>saved.number===book.number));
+   const replaced=duplicates.map(book=>bookNames[book.number]).join('、');
+   if (replaced && !confirm(replaced+' の教材を選んだ版に入れ替えますか？')) return;
+   await installBooks(parsed);
+   navigator.storage?.persist?.().catch(()=>{});
+   toast(parsed.length+'巻の教材を保存しました。');
+   if (page==='settings') renderSettings();
+  } catch(error) {
+   toast(error.name==='QuotaExceededError'?'空き容量が足りません。端末の容量を確認してください。':error.message);
+  } finally {
+   event.target.value='';
+   setMaterialControls(false);
+  }
+ };
+ for (const button of $$('[data-delete-book]')) button.onclick=async()=>{
+  const number=Number(button.dataset.deleteBook);
+  if (materialsBusy || !confirm(bookNames[number]+' の譜面と画像をこの端末から削除しますか？ 練習記録は残ります。')) return;
+  setMaterialControls(true);
+  try {
+   await deleteBook(number);
+   toast('教材を削除しました。');
+   if (page==='settings') renderSettings();
+  } catch(error) { toast(error.message); }
+  finally { setMaterialControls(false); }
+ };
+ $('#saveProfiles').onclick=()=>{
+  for (const id of profiles) state.profiles[id].name=$('#name-'+id).value.trim();
+  state.settings.goal=$('#goal').value.trim();
+  save();updateTop();toast('設定を保存しました。');
+ };
+ $('#exportBackup').onclick=()=>download(JSON.stringify(state,null,2),'おとのほしの記録.json','application/json');
+ $('#backupImport').onchange=importBackup;
+ $('#windowsTimingImport').onchange=importWindowsTimings;
+ $('#windowsFirstRecording').onchange=event=>{
+  state.settings.useWindowsFirstRecording=event.target.checked;
+  save();
+ };
+ $('#homeworkBook').value=String(state.homework?.book??0);
+ $('#importHomework').onclick=()=>{
+  const lessonDate=$('#homeworkDate').value;
+  const text=$('#homeworkText').value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !text) return toast('宿題の日付と本文を入力してください。');
+  state.homework={lessonDate,text,book:Number($('#homeworkBook').value)};
+  save();toast('宿題を保存しました。');
+ };
+ wirePwaControls();
+ setMaterialControls(materialsBusy);
+}
+
+function setMaterialControls(busy) {
+ materialsBusy=busy;
+ for (const element of $$('#bookPack, [data-delete-book]')) element.disabled=busy;
+ if (busy && $('#bookStatus')) $('#bookStatus').textContent='教材を処理しています…';
+ else if ($('#bookStatus')) {
+  const count=installedBooks().length;
+  $('#bookStatus').textContent=count?count+'巻を保存済み':'教科書は未登録です。基礎れんしゅうはすぐに使えます。';
+ }
+}
+
+async function importBackup(event) {
+ const file=event.target.files[0];
+ if (!file) return;
+ try {
+  if (file.size>5*1024*1024) throw Error('バックアップが大きすぎます。');
+  const restored=readBackup(JSON.parse(await file.text()),parseCustom);
+  if (!confirm('この端末の練習記録・設定を、選んだバックアップに入れ替えますか？')) return;
+  localStorage.setItem(KEY,JSON.stringify(restored));
+  disconnectInput();
+  state=restored;
+  if (['wait','rhythm','score'].includes(state.settings.practiceMode)) practiceMode=state.settings.practiceMode;
+  updateTop();
+  if (page==='settings') renderSettings();
+  toast('記録と設定を読み込みました。');
+ } catch(error) { toast('復元できませんでした。'+error.message); }
+ finally { event.target.value=''; }
+}
+
+async function importWindowsTimings(event) {
+ const file=event.target.files[0];
+ if (!file) return;
+ try {
+  if (file.size>5*1024*1024) throw Error('バックアップが大きすぎます。');
+  const entries=extractWindowsTimings(JSON.parse(await file.text()));
+  const count=Object.keys(entries).length;
+  if (!count) throw Error('このバックアップには取り込める保存値がありません。');
+  const nextSettings={...state.settings,windowsTimings:{...state.settings.windowsTimings,...entries}};
+  localStorage.setItem(KEY,JSON.stringify({...state,settings:nextSettings}));
+  state.settings=nextSettings;
+  if (page==='settings') renderSettings();
+  toast(count+'件の音源調整を取り込みました。');
+ } catch(error) { toast('音源調整を取り込めませんでした。'+error.message); }
+ finally { event.target.value=''; }
+}
+
 function download(content,name,type){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-async function importBackup(e){const f=e.target.files[0];if(!f)return;try{if(f.size>3e6)throw Error('バックアップが大きすぎます。');const s=JSON.parse(await f.text());if(s.version!==1||!['haru','icchan'].includes(s.profile)||!s.settings||!s.custom)throw Error('バックアップの形式が違います。');for(const id of ['haru','icchan']){const p=s.profiles?.[id];if(!p||!Array.isArray(p.sessions)||p.sessions.length>3000||!p.checks||p.sessions.some(v=>typeof v.title!=='string'||!Number.isInteger(v.stars)||v.stars<0||v.stars>5||typeof v.date!=='string'))throw Error('記録の形式が違います。');}for(const v of Object.values(s.custom)){if(typeof v.text!=='string')throw Error('譜面の形式が違います。');v.events=parseCustom(v.text);if(!(v.bpm>=30&&v.bpm<=200))throw Error('テンポの形式が違います。');}if(s.homework&&(typeof s.homework.text!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(s.homework.lessonDate)))throw Error('宿題の形式が違います。');disconnectInput();state=s;state.settings.input='touch';save();updateTop();renderSettings();toast('記録を読み込みました。');}catch(e){toast(e.message);}}
-let dbPromise,bookCount=0;
-function db(){return dbPromise ||=new Promise((resolve,reject)=>{const req=indexedDB.open('otonohoshi-materials',1);req.onupgradeneeded=()=>req.result.createObjectStore('pages',{keyPath:'id'});req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}
-async function storeBooks(pages){const d=await db();await new Promise((resolve,reject)=>{const tx=d.transaction('pages','readwrite');for(const p of pages)tx.objectStore('pages').put({...p,id:`${p.book}-${p.spread}`});tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});bookCount=(await getBookKeys()).length;}
-async function getBookKeys(){const d=await db();return new Promise((resolve,reject)=>{const r=d.transaction('pages').objectStore('pages').getAllKeys();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
-async function getBookImage(book,spread){const d=await db();return new Promise(resolve=>{const r=d.transaction('pages').objectStore('pages').get(`${book}-${spread}`);r.onsuccess=()=>resolve(r.result?.image);r.onerror=()=>resolve(null);});}
+function renderLibrary(){
+ const installed=installedBooks();
+ const tabs=[...installed.map(book=>[String(book.number),bookNames[book.number]]),['original','きほんのれんしゅう']];
+ if (!tabs.some(([id])=>id===libraryTab)) libraryTab=tabs[0][0];
+ $('#main').innerHTML=heading('きょうは、なにを ひこう？')+`<div class="tabs">
+  ${tabs.map(([id,title])=>`<button data-tab="${id}" class="${libraryTab===id?'active':''}">${esc(title)}</button>`).join('')}
+  <input id="songSearch" class="search" aria-label="曲をさがす" placeholder="きょくを さがす" value="${esc(filter)}">
+ </div><div id="songGrid" class="library-grid"></div><p><button id="manageBooks">教材パックを管理する</button></p>`;
+ renderSongGrid();
+ for (const button of $$('[data-tab]')) button.onclick=()=>{
+  libraryTab=button.dataset.tab;
+  filter='';
+  renderLibrary();
+ };
+ $('#songSearch').oninput=event=>{filter=event.target.value;renderSongGrid();};
+ $('#manageBooks').onclick=()=>navigate('settings');
+}
+
+function openSong(id,{showStars=false}={}){
+ const song=catalog.find(item=>item.id===id);
+ if (!song&&!scoreFor(id)) return navigate('library');
+ if (showStars&&practiceMode==='score') practiceMode='wait';
+ if (id!==activeId && audioUrl) {
+  stopPractice();
+  URL.revokeObjectURL(audioUrl);
+  audio.removeAttribute('src');
+  audio.load();
+  audioUrl=null;
+  audioFilename='';
+ }
+ activeId=id;
+ part='all';
+ range='all';
+ completedOnce=false;
+ sheetSpread=0;
+ loadTiming();
+ navigate(scoreFor(id)?'practice':'sheet');
+}
+
 let sheetSpread=0;
-function openSong(id){activeId=id;part='all';range='all';bpmOverride=state.settings.timings?.[id]?.bpm||null;audioOffset=state.settings.timings?.[id]?.offset||0;includeIntro=state.settings.timings?.[id]?.includeIntro!==false;alignmentMessage='';alignmentEpoch++;completedOnce=false;sheetSpread=0;view='stars';if(scoreFor(id))navigate('practice');else navigate('sheet');}
-async function renderSheet(){const s=catalog.find(s=>s.id===activeId);if(!s)return navigate('library');sheetSpread=sheetSpread||Math.floor(s.page/2)+1;$('#main').innerHTML=`<div class="practice-head"><button class="back" id="back">←</button><div><h1>${esc(s.title)}</h1><p>プレジュニア${s.book} · p.${s.page} · 教科書でれんしゅう</p></div></div><div class="sheet-actions"><button id="prevSheet">← 前のページ</button><span id="sheetPage">p.${(sheetSpread-1)*2}–${(sheetSpread-1)*2+1}</span><button id="nextSheet">次のページ →</button><button id="songAudio">♫ ヤマハの音源を小窓で開く</button></div><div id="sheetContent" class="card"><p>教材を読み込んでいます…</p></div><div class="card" style="margin-top:15px"><h3>きいて、うたって、ひいてみよう。</h3><p class="muted">紙の教科書やこの楽譜を見て、音のつながりや指使いも確かめよう。おうちの人と確認したら、星を1つ記録します。</p><div class="button-row"><button id="manualDone" class="primary" ${completedOnce?'disabled':''}>${completedOnce?'きょうの1回を記録しました':'おうちの人と確認して、できた！'}</button>${scoreFor(activeId)?'<button id="goStars">星あつめに戻る</button>':''}</div></div>`;$('#back').onclick=()=>navigate('library');$('#prevSheet').onclick=()=>{sheetSpread=Math.max(2,sheetSpread-1);renderSheet();};$('#nextSheet').onclick=()=>{sheetSpread=Math.min(32,sheetSpread+1);renderSheet();};$('#songAudio').onclick=()=>openMedia(s.audioUrl||COURSE_URL);$('#manualDone').onclick=()=>{if(completedOnce)return;record('manual',s.title,{id:s.id});completedOnce=true;toast('がんばったね。星をひとつ あつめたよ！');renderSheet();};if($('#goStars'))$('#goStars').onclick=()=>navigate('practice');try{const image=await getBookImage(s.book,sheetSpread);if(page!=='sheet')return;$('#sheetContent').innerHTML=image?`<img class="sheet-image" src="${image}" alt="プレジュニア${s.book}の見開き ${sheetSpread}">`:`<div class="empty"><p>この端末に教科書の画像がまだありません。</p><p>紙の教科書の p.${(sheetSpread-1)*2} を開くか、教材パックを取り込んでください。</p><button id="addBooks">教科書を取り込む →</button></div>`;if($('#addBooks'))$('#addBooks').onclick=()=>navigate('settings');}catch{$('#sheetContent').textContent='この環境では教材を保存できません。紙の教科書を開いて練習してください。';}}
-function filteredScore(){const s=scoreFor(activeId);return prepareScore(s,{part,range,bpm:bpmOverride||s.bpm});}
-function renderPractice(){const s=scoreFor(activeId);if(!s)return navigate('sheet');const c=catalog.find(c=>c.id===activeId),total=s.events.reduce((m,e)=>Math.max(m,e.beat+e.duration),0);if(range!=='all'&&+range>=total)range='all';$('#main').innerHTML=`<div class="practice-head"><button class="back" id="back">←</button><div><h1>${esc(titleOf(activeId))}</h1><p>${esc(s.source)} · ${bpmOverride||s.bpm} BPM · ${s.hand}</p></div></div><div class="mode-tabs"><button data-mode="wait" class="${practiceMode==='wait'?'active':''}">✧ 正しい音まで まつ</button><button data-mode="rhythm" class="${practiceMode==='rhythm'?'active':''}">♫ リズムで とおす</button><button data-mode="score" class="${practiceMode==='score'?'active':''}">♮ 楽譜で ひく・採点</button>${c?'<button id="paperView">▤ 教科書を見る</button>':''}</div><div class="practice-layout"><div class="game-column"><div class="game-toolbar"><label class="field">はやさ<select id="speed">${[[.5,'ゆっくり · 0.5'],[.65,'すこしゆっくり · 0.65'],[.8,'おすすめ · 0.8'],[1,'そのまま · 1.0']].map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></label><label class="field">れんしゅうするところ<select id="range"><option value="all">ぜんぶ</option>${Array.from({length:Math.ceil(total/(s.meter*4))},(_,i)=>`<option value="${i*s.meter*4}">${i*4+1}〜${Math.min(Math.ceil(total/s.meter),i*4+4)}小節</option>`).join('')}</select></label><label class="field">パート<select id="part"><option value="all">両方 / 旋律</option><option value="right">右手</option><option value="left">左手</option></select></label><button id="fullScreen" aria-label="練習画面を全画面にする">⛶</button><button id="restart" aria-label="最初から">↺</button><button id="play" class="primary">▶ はじめる</button></div><section class="score-panel"><div class="score-label"><span>♮ がくふガイド（音の出だし）</span><label><input id="showLabels" type="checkbox" ${state.settings.labels?'checked':''}> ドレミ</label></div><div id="scoreArea"></div></section><section class="game"><div class="game-meta"><span id="position">4つ かぞえたら、はじめよう。</span><span>あつめた星 <b id="hitCount">0</b></span></div><div class="runway"><canvas id="sky" aria-label="音符の星が鍵盤に向かって進みます"></canvas><div id="gameFeedback" class="game-feedback" role="status">じゅんびができたら、はじめるをおしてね。</div><div class="hit-line"><span>ここで ひこう</span></div></div><div id="keyboard" class="keyboard" aria-label="ピアノの鍵盤"></div><div class="game-progress"><i id="progress"></i></div></section><div class="game-help"><span>★ 黄色＝右手・旋律　✦ ミント＝左手</span><span>長いしっぽ＝音のながさ</span></div><p class="muted" id="modeHelp">${practiceMode==='wait'?'星が線に来たら止まります。正しい音を全部ひくと進みます。':'星が線に来たらひきます。まちがえても止まらず、つぎの音へ。'}</p><p class="muted" style="font-size:10px">音の高さと弾き始めを判定します。長さ・指使い・強弱は楽譜と音を聞いて確認しよう。和音はMIDIで練習してください。</p></div><aside class="practice-side"><section class="card now-card"><span class="eyebrow">NEXT LITTLE NOTE</span><h3>つぎの おと</h3><div id="nextNote" class="now-note">—</div><div id="fingerNote" class="finger-note"></div><p id="heardPractice">ひいた音：${esc(heard)}</p><button id="inputSettings">🎹 ${connected?'入力せつぞく中':'ピアノをつなぐ'}</button></section><section class="card"><h3>♫ いっしょに きく</h3><label class="field">音源<select id="audioSource"><option value="none">音源なし</option><option value="guide">音のガイド（アプリ）</option><option value="yamaha">ヤマハの音源（連携）</option><option value="file">手元の音源ファイル</option></select></label><div id="audioOptions"></div><p id="audioStatus" class="audio-status"></p><button id="openMedia">ヤマハを小窓で開く ↗</button><p class="remote-window-note">ログイン済みの同じブラウザーで開きます。</p><div class="yamaha-links"><a id="yamahaDirectLink" href="${esc(c?.audioUrl||COURSE_URL)}" target="_blank" rel="noopener">音源ページを別タブで開く ↗</a><a href="${COURSE_URL}" target="_blank" rel="noopener">教材トップから選ぶ ↗</a><button id="probeMediaHelper">ヘルパーとの接続を再確認</button></div><p class="notice">ヤマハのページはアプリ内への埋め込みで表示できない場合があるため、小窓・別タブで表示します。音源の再生・停止は、このアプリから連携できます。</p></section><section class="card"><h3>れんしゅうのコツ</h3><p>① 音をきく<br>② ドレミでうたう<br>③ ゆっくりひく<br>④ 楽譜を見て、とおしてひく</p><p>親指＝1、人さし指＝2、中指＝3、薬指＝4、小指＝5。</p></section></aside></div>`;
+function renderSheet(){
+ const song=catalog.find(item=>item.id===activeId);
+ if (!song) return navigate('library');
+ if (!sheetSpread) sheetSpread=song.spread??(song.page===null?1:Math.floor(song.page/2)+1);
+ const image=bookImage(song.book,sheetSpread);
+ const maximum=spreadCount(song.book);
+ $('#main').innerHTML=`<div class="practice-head"><button class="back" id="back" aria-label="曲一覧に戻る">←</button>
+ <div><h1>${esc(song.title)}</h1><p>${esc(bookNames[song.book])}${song.page?' · p.'+song.page:''}</p></div></div>
+ <div class="sheet-actions">
+  <button id="prevSheet" ${sheetSpread<=1?'disabled':''}>← 前のページ</button>
+  <span>見開き ${sheetSpread} / ${maximum}</span>
+  <button id="nextSheet" ${sheetSpread>=maximum?'disabled':''}>次のページ →</button>
+  ${scoreFor(song.id)?'<button id="goStars" class="primary">★ 星あつめ・採点へ</button>':''}
+ </div>
+ <div id="sheetContent" class="card">${!image?'<p>紙の教科書か、画像を含む教材パックを使って練習してください。</p>':''}</div>
+ <div class="card sheet-record"><button id="manualDone" class="primary" ${completedOnce?'disabled':''}>${completedOnce?'きょうの1回を記録しました':'おうちの人と確認して、できた！'}</button></div>`;
+ if (image) {
+  const img=document.createElement('img');
+  img.className='sheet-image';
+  img.src=image;
+  img.alt=bookNames[song.book]+'の見開き '+sheetSpread;
+  $('#sheetContent').append(img);
+ }
+ $('#back').onclick=()=>navigate('library');
+ $('#prevSheet').onclick=()=>{sheetSpread=Math.max(1,sheetSpread-1);renderSheet();};
+ $('#nextSheet').onclick=()=>{sheetSpread=Math.min(maximum,sheetSpread+1);renderSheet();};
+ if ($('#goStars')) $('#goStars').onclick=()=>openSong(song.id,{showStars:true});
+ $('#manualDone').onclick=()=>{
+  if (completedOnce) return;
+  record('manual',song.title,{id:song.id});
+  completedOnce=true;
+  toast('星をひとつ あつめたよ！');
+  renderSheet();
+ };
+}
+
+let assignedScore=null;
+
+function setupEnsembleControls(score,song){
+ assignedScore=null;
+ if(![3,4].includes(song?.book))return;
+ const chords=leftHandChords(score);
+ if(!chords.length)return;
+ const saved=profile().ensembleParts?.[song.id];
+ const savedScore=ensembleScore(score,saved?.choices);
+ if(saved?.enabled&&savedScore)assignedScore=savedScore;
+ const preset=primaryEnsemblePresets[song.id];
+ const panel=document.createElement('section');
+ panel.className='ensemble-panel card';
+ panel.setAttribute('aria-label','左手のアンサンブル');
+ const assignedNames=savedScore?chords.map(chord=>saved.choices[chord.beat]).filter(Number.isInteger).map(displayNote):[];
+ const selectedNotes=[...new Set(assignedNames)].join('・');
+ panel.innerHTML=`<div class="ensemble-toolbar">
+  <strong>左手のアンサンブル</strong>
+  ${assignedScore?`<span role="status">${esc(child())}の担当を反映中${selectedNotes?`（左手の和音を${esc(selectedNotes)}に変更）`:''}</span>`:''}
+  ${preset?'<button type="button" id="ensembleSolDo" class="soft">ソ・ドの担当で練習</button>':''}
+  ${savedScore&&!assignedScore?'<button type="button" id="ensembleResume" class="soft">保存した担当で練習</button>':''}
+  ${assignedScore?'<button type="button" id="ensembleFull">教科書の譜面に戻す</button>':''}
+  </div>
+  <details><summary>${savedScore?'担当をえらび直す':'担当の音をえらぶ'}</summary>
+  <p>左手の音が3つ以上重なったところだけ、担当の音をえらぼう。右手と左手のほかの音は譜面どおりです。</p>
+  <form id="ensembleForm"><div class="ensemble-choices">${chords.map((chord,index)=>{
+   const current=savedScore?saved.choices[chord.beat]:undefined;
+   const measure=Math.floor((chord.beat-(score.pickupBeats||0))/score.meter)+1;
+   const options=chord.notes.map(note=>`<option value="${note}" ${current===note?'selected':''}>${esc(displayNoteFull(note))}</option>`).join('');
+   return `<label class="field">${index+1}回目（${measure>0?`${measure}小節`:'弱起'}）<select data-beat="${chord.beat}" required><option value="">音をえらぶ</option>${options}<option value="rest" ${current===null?'selected':''}>おやすみ</option></select></label>`;
+  }).join('')}</div><button type="submit" class="primary">担当の星で練習</button></form></details>`;
+ $('.game-toolbar').before(panel);
+
+ const selectPart=(choices,enabled)=>{
+  if(enabled&&!ensembleScore(score,choices))return toast('弾く音を1つ以上えらんでください。');
+  profile().ensembleParts||={};
+  profile().ensembleParts[song.id]={choices,enabled};
+  if(enabled){
+   part='all';
+   if(practiceMode==='score')practiceMode='wait';
+  }
+  save();
+  renderPractice();
+ };
+ if(preset)$('#ensembleSolDo').onclick=()=>selectPart(preset,true);
+ if(savedScore&&!assignedScore)$('#ensembleResume').onclick=()=>selectPart(saved.choices,true);
+ if(assignedScore)$('#ensembleFull').onclick=()=>selectPart(saved.choices,false);
+ $('#ensembleForm').onsubmit=event=>{
+  event.preventDefault();
+  const choices=Object.fromEntries([...event.currentTarget.querySelectorAll('select')].map(select=>[
+   select.dataset.beat,select.value==='rest'?null:Number(select.value)
+  ]));
+  selectPart(choices,true);
+ };
+}
+
+function filteredScore(){
+ const score=(assignedScore??scoreFor(activeId));
+ if(part==='middle'&&score.middleEvents) return prepareScore({...score,events:score.middleEvents,hand:'②'},{range,bpm:bpmOverride||score.bpm});
+ return prepareScore(score,{part,range,bpm:bpmOverride||score.bpm});
+}
+function renderPractice(){const s=scoreFor(activeId);if(!s)return navigate('sheet');if(s.rhythmOnly)part='all';const c=catalog.find(c=>c.id===activeId),total=s.events.reduce((m,e)=>Math.max(m,e.beat+e.duration),0);if(range!=='all'&&+range>=total)range='all';$('#main').innerHTML=`<div class="practice-head"><button class="back" id="back">←</button><div><h1>${esc(titleOf(activeId))}</h1><p>${esc(s.source)} · ${bpmOverride||s.bpm} BPM · ${partCaption(s)}</p></div></div><div class="mode-tabs"><button data-mode="wait" class="${practiceMode==='wait'?'active':''}">✧ 正しい音まで まつ</button><button data-mode="rhythm" class="${practiceMode==='rhythm'?'active':''}">★ 星で とおす・採点</button><button data-mode="score" class="${practiceMode==='score'?'active':''}">♮ 楽譜で ひく・採点</button>${c?'<button id="paperView">▤ 教科書を見る</button>':''}</div><div class="practice-layout"><div class="game-column"><div class="game-toolbar"><label class="field">はやさ<select id="speed">${[[.5,'ゆっくり · 0.5'],[.65,'すこしゆっくり · 0.65'],[.8,'おすすめ · 0.8'],[1,'そのまま · 1.0']].map(([v,t])=>`<option value="${v}">${t}</option>`).join('')}</select></label><label class="field">れんしゅうするところ<select id="range"><option value="all">ぜんぶ</option>${Array.from({length:Math.ceil(total/(s.meter*4))},(_,i)=>`<option value="${i*s.meter*4}">${i*4+1}〜${Math.min(Math.ceil(total/s.meter),i*4+4)}小節</option>`).join('')}</select></label><label class="field">パート<select id="part"><option value="all">両方 / 旋律</option><option value="right">右手</option><option value="left">左手</option></select></label><button id="fullScreen" aria-label="練習画面を全画面にする">⛶</button><button id="restart" aria-label="最初から">↺</button><button id="play" class="primary">▶ はじめる</button></div><section class="score-panel"><div class="score-label"><span>♮ がくふガイド（音の出だし）</span><label><input id="showLabels" type="checkbox" ${state.settings.labels?'checked':''}> ドレミ</label></div><div id="scoreArea"></div></section><section class="game"><div class="game-meta"><span id="position">4つ かぞえたら、はじめよう。</span><span>あつめた星 <b id="hitCount">0</b></span></div><div class="runway"><canvas id="sky" aria-label="音符の星が鍵盤に向かって進みます"></canvas><div id="gameFeedback" class="game-feedback" role="status">じゅんびができたら、はじめるをおしてね。</div><div class="hit-line"><span>ここで ひこう</span></div></div><div id="keyboard" class="keyboard" aria-label="ピアノの鍵盤"></div><div class="game-progress"><i id="progress"></i></div></section><div class="game-help"><span>★ 黄色＝右手・旋律　✦ ミント＝左手</span><span>長いしっぽ＝音のながさ</span></div><p class="muted" id="modeHelp">${practiceMode==='wait'?'星が線に来たら止まります。正しい音を全部ひくと進みます。':'星が線に来たらひきます。まちがえても止まらず、つぎの音へ。'}</p><p class="muted" style="font-size:10px">音の高さと弾き始めを判定します。長さ・指使い・強弱は楽譜と音を聞いて確認しよう。和音はMIDIで練習してください。</p></div><aside class="practice-side"><section class="card now-card"><span class="eyebrow">NEXT LITTLE NOTE</span><h3>つぎの おと</h3><div id="nextNote" class="now-note">—</div><div id="fingerNote" class="finger-note"></div><p id="heardPractice">ひいた音：${esc(heard)}</p><button id="inputSettings">🎹 ${connected?'入力せつぞく中':'ピアノをつなぐ'}</button></section><section class="card"><h3>♫ いっしょに きく</h3><label class="field">音源<select id="audioSource"><option value="none">音源なし</option><option value="guide">音のガイド（アプリ）</option><option value="file">手元の音源ファイル</option></select></label><div id="audioOptions"></div><p id="audioStatus" class="audio-status"></p>
+</section><section class="card"><h3>れんしゅうのコツ</h3><p>① 音をきく<br>② ドレミでうたう<br>③ ゆっくりひく<br>④ 楽譜を見て、とおしてひく</p><p>親指＝1、人さし指＝2、中指＝3、薬指＝4、小指＝5。</p></section></aside></div>`;
+ setupEnsembleControls(s,c);
  if(practiceMode==='score')setupNotationUI();
- $('#back').onclick=()=>navigate('library');$$('[data-mode]').forEach(b=>b.onclick=()=>{stopPractice();practiceMode=b.dataset.mode;state.settings.practiceMode=practiceMode;save();renderPractice();});if($('#paperView'))$('#paperView').onclick=()=>navigate('sheet');$('#speed').value=speed;$('#range').value=range;$('#part').value=part;for(const [id,fn] of [['speed',v=>speed=+v],['range',v=>range=v],['part',v=>part=v]])$('#'+id).onchange=e=>{stopPractice();fn(e.target.value);setupEngine();updateAudioStatus();};$('#fullScreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else if($('.practice-layout').requestFullscreen)await $('.practice-layout').requestFullscreen();else toast('このブラウザーは全画面表示に対応していません。');}catch{toast('全画面表示を利用できませんでした。');}};$('#restart').onclick=()=>{stopPractice();setupEngine();};$('#play').onclick=togglePlay;$('#showLabels').onchange=e=>{if(practiceMode==='score'){state.settings.scoreLabels=e.target.checked;notationRendered='';}else state.settings.labels=e.target.checked;save();buildKeyboard(filteredScore().events);renderStaff();};$('#inputSettings').onclick=()=>navigate('settings');$('#audioSource').value=sourceType;$('#audioSource').onchange=async e=>{stopPractice();if(sourceType==='yamaha')await sendMedia('pause').catch(()=>{});sourceType=e.target.value;renderAudioOptions();};$('#openMedia').onclick=()=>openMedia(c?.audioUrl||COURSE_URL);$('#probeMediaHelper').onclick=probeHelper;renderAudioOptions();setupEngine();}
-function renderAudioOptions(){if(!$('#audioOptions'))return;$('#audioOptions').innerHTML=sourceType==='file'?`<label class="field">音源ファイル<input id="audioFile" type="file" accept="audio/*,video/mp4"></label><label class="field">楽譜の始まり・音源内の時刻（秒）<input id="audioOffset" type="number" min="0" step="0.1" value="${audioOffset}"></label><p class="muted" id="audioFileName">${audioUrl?'ファイルを選択済み':'ファイルは端末内だけで使います。'}</p>`:sourceType==='yamaha'?`<p class="muted">${esc(helperStatusText())}</p><label class="field">楽譜の始まり・音源内の時刻（秒）<input id="audioOffset" type="number" min="0" step="0.1" value="${audioOffset}"></label><button id="checkMedia">音源との接続を確認</button><button id="autoAlign" style="margin-top:6px">音源からテンポ・開始位置を自動調整（推定）</button><p class="muted" id="alignmentStatus" role="status"></p><button id="captureOffset" style="margin-top:6px">小窓の現在位置を、曲のはじめに</button>`:sourceType==='guide'?'<p class="muted">譜面の音を端末で鳴らします。ヤマハの伴奏とは別です。</p>':'';if($('#audioFile'))$('#audioFile').onchange=e=>{const f=e.target.files[0];if(!f)return;audio.pause();if(audioUrl)URL.revokeObjectURL(audioUrl);audioUrl=URL.createObjectURL(f);audio.src=audioUrl;audio.load();$('#audioFileName').textContent=f.name;audioOffset=0;updateAudioStatus();};if($('#audioOffset')){const intro=document.createElement('label');intro.className='inline-label';intro.innerHTML='<input id="includeIntro" type="checkbox" '+(includeIntro?'checked':'')+'>前奏を最初からきく（ぜんぶ練習するとき）';$('#audioOptions').append(intro);$('#includeIntro').onchange=e=>{stopPractice();includeIntro=e.target.checked;persistTiming();};const label=document.createElement('label');label.className='field';label.textContent='楽譜のテンポ（BPM）';const input=document.createElement('input');input.type='number';input.min=30;input.max=200;input.value=bpmOverride||scoreFor(activeId).bpm;input.id='syncBpm';label.append(input);$('#audioOptions').append(label);input.onchange=()=>{stopPractice();bpmOverride=Math.max(30,Math.min(200,+input.value||80));state.settings.timings||={};state.settings.timings[activeId]={bpm:bpmOverride,offset:audioOffset,includeIntro,method:'manual'};save();refreshTimingLabel();updateTempoCaption();setupEngine();};}if($('#captureOffset'))$('#captureOffset').onclick=async()=>{stopPractice();try{const r=await sendMedia('status');if(!r.paused)return toast('小窓で最初の音の位置に一時停止してから押してください。');audioOffset=r.time;$('#audioOffset').value=audioOffset.toFixed(2);state.settings.timings||={};state.settings.timings[activeId]={bpm:bpmOverride||scoreFor(activeId).bpm,offset:audioOffset,includeIntro,method:'manual'};save();refreshTimingLabel();toast('曲の開始位置を保存しました。');}catch{toast('小窓の音源と連携ヘルパーを確認してください。');}};if($('#audioOffset'))$('#audioOffset').onchange=e=>{stopPractice();audioOffset=Math.max(0,+e.target.value||0);state.settings.timings||={};state.settings.timings[activeId]={bpm:bpmOverride||scoreFor(activeId).bpm,offset:audioOffset,includeIntro,method:'manual'};save();refreshTimingLabel();};if($('#checkMedia'))$('#checkMedia').onclick=async()=>{if(!bridgeReady){probeHelper();return;}try{const r=await sendMedia('status');mediaReady=!!r.controllable;mediaError='';updateAudioStatus();toast(mediaReady?'音源を検出しました。再生できるかは練習開始時に確認します。':'ヤマハで音源を選び、一度再生してから一時停止してください。');if(mediaReady)await autoAlignSong({automatic:true});}catch(error){toast(error.message||'連携ヘルパーとヤマハの小窓を確認してください。');}};bindAlignmentControls();updateAudioStatus();}
-let audioOffset=0,bpmOverride=null,includeIntro=true,alignmentBusy=false,alignmentMessage='',alignmentEpoch=0,mediaClock=null,clockRequest=false,lastClockPoll=0,practiceFresh=true,introGate=null,playbackEpoch=0,guidePlayed=new Set(),guideSounds=new Set();
-const alignmentAttempts=new Set();
-function persistTiming(method='manual',extra={}){state.settings.timings||={};state.settings.timings[activeId]={bpm:bpmOverride||scoreFor(activeId).bpm,offset:audioOffset,includeIntro,method,...extra};save();refreshTimingLabel();}
-function refreshTimingLabel(){const el=$('#alignmentStatus');if(!el)return;const saved=state.settings.timings?.[activeId];el.textContent=alignmentMessage||(saved?`${saved.method==='audio-match'?'音源から推定・保存済み':'この曲の調整を保存済み'}：${saved.bpm} BPM ／ ${Number(saved.offset||0).toFixed(2)} 秒。次回も使います。`:'まだ音源と照合していません。接続確認時に自動調整を試します。');}
-function bindAlignmentControls(){refreshTimingLabel();if($('#autoAlign'))$('#autoAlign').onclick=()=>autoAlignSong();}
-async function autoAlignSong({automatic=false}={}){
- const id=activeId,epoch=alignmentEpoch;
- if(alignmentBusy||sourceType!=='yamaha')return;
- if(automatic&&(state.settings.timings?.[id]||alignmentAttempts.has(id)))return;
- if(!bridgeAutoAlign){if(!automatic){alignmentMessage='自動調整には連携ヘルパー1.3.0以降が必要です。';refreshTimingLabel();}return;}
- stopPractice();alignmentBusy=true;alignmentAttempts.add(id);alignmentMessage='音源と楽譜を端末内で照合しています（最大60秒）。音声は外部に送りません。';refreshTimingLabel();if($('#autoAlign'))$('#autoAlign').disabled=true;
- try{
-  const score=scoreFor(id),events=score.events.filter(e=>e.notes.length).slice(0,28).map(e=>({beat:e.beat,duration:e.duration,notes:e.notes,rightNotes:e.rightNotes}));
-  const r=await sendMedia('analyse',{events,bpm:score.bpm});if(id!==activeId||epoch!==alignmentEpoch)return;
-  if(!r.alignment?.accepted){alignmentMessage=(r.alignment?.reason||'自動調整できませんでした。')+' 保存値は変更していません。';return;}
-  bpmOverride=r.alignment.bpm;audioOffset=r.alignment.offset;includeIntro=true;
-  alignmentMessage='';persistTiming('audio-match',{quality:r.alignment.quality,margin:r.alignment.margin});
-  if($('#audioOffset'))$('#audioOffset').value=audioOffset.toFixed(3);if($('#includeIntro'))$('#includeIntro').checked=true;updateTempoCaption();setupEngine();toast('音源から開始位置とテンポを推定し、この曲に保存しました。');
- }catch(error){if(id===activeId&&epoch===alignmentEpoch)alignmentMessage='自動調整できませんでした：'+error.message+' 保存値は変更していません。';}
- finally{alignmentBusy=false;if(id===activeId&&epoch===alignmentEpoch){if($('#autoAlign'))$('#autoAlign').disabled=false;refreshTimingLabel();}}
+ const partSelect=$('#part'),availableEvents=(assignedScore??s).events;
+ if(s.middleEvents)partSelect.innerHTML='<option value="all">① と ③</option><option value="right">① 上のパート</option><option value="middle">② 真ん中のパート</option><option value="left">③ 下のパート</option>';
+
+ for(const hand of ['right','left'])partSelect.querySelector(`option[value="${hand}"]`).disabled=!availableEvents.some(event=>notesForPart(event,hand).length);
+ if(partSelect.querySelector(`option[value="${part}"]`)?.disabled)part='all';
+ if(s.rhythmOnly){$('#part').disabled=true;$('#showLabels').closest('label').style.display='none';$('#modeHelp').textContent='リズムの曲です。星に合わせて好きな鍵盤を押そう。音の高さは採点しません。';$('#modeHelp').nextElementSibling.textContent='弾くタイミングを判定します。長さや強弱は教科書と音を聞いて確認しよう。';$('.game-help').innerHTML='<span>★ どの鍵盤でもリズムを判定します</span><span>2つのパートが同時に鳴る所は1回でOK</span>';if(practiceMode!=='score')$('.score-label span').textContent='♩ リズムガイド（音の高さはありません）';}
+ $('#back').onclick=()=>navigate('library');$$('[data-mode]').forEach(b=>b.onclick=()=>{stopPractice();practiceMode=b.dataset.mode;state.settings.practiceMode=practiceMode;save();renderPractice();});if($('#paperView'))$('#paperView').onclick=()=>navigate('sheet');$('#speed').value=speed;$('#range').value=range;$('#part').value=part;for(const [id,fn] of [['speed',v=>speed=+v],['range',v=>range=v],['part',v=>part=v]])$('#'+id).onchange=e=>{stopPractice();fn(e.target.value);setupEngine();updateAudioStatus();};$('#fullScreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else if($('.practice-layout').requestFullscreen)await $('.practice-layout').requestFullscreen();else toast('このブラウザーは全画面表示に対応していません。');}catch{toast('全画面表示を利用できませんでした。');}};$('#restart').onclick=()=>{stopPractice();setupEngine();};$('#play').onclick=togglePlay;$('#showLabels').onchange=e=>{if(practiceMode==='score'){state.settings.scoreLabels=e.target.checked;notationRendered='';}else state.settings.labels=e.target.checked;save();buildKeyboard(filteredScore().events);renderStaff();};$('#inputSettings').onclick=connectFromPractice;$('#audioSource').value=sourceType;$('#audioSource').onchange=event=>{
+ stopPractice();
+ sourceType=event.target.value;
+ loadTiming();
+ renderPractice();
+};
+ renderAudioOptions();setupEngine();}
+
+function renderAudioOptions() {
+ const panel=$('#audioOptions');
+ if (!panel) return;
+ panel.replaceChildren();
+ if (sourceType==='file') {
+  const candidates=availableFileTimings(state.settings,activeId);
+  const timing=resolveTiming(state.settings,activeId,sourceType);
+  panel.innerHTML=`<label class="field">音源ファイル<input id="audioFile" type="file" accept="audio/*,video/mp4"></label>
+   <p id="audioFileName" class="muted"></p>
+   ${candidates.length?`<label class="field">音源の調整値<select id="fileTimingSource">
+    <option value="auto">端末の設定に従う</option><option value="local">この曲のファイル用の設定</option>
+    ${candidates.map(({key,name,entry})=>`<option value="${esc(key)}">${esc(name)} · ${entry.bpm} BPM ／ ${entry.offset.toFixed(2)} 秒</option>`).join('')}
+   </select></label><p id="fileTimingLabel" class="muted"></p>`:''}
+   <label class="field">楽譜の始まり（秒）<input id="audioOffset" type="number" min="0" max="7200" step="0.01" value="${audioOffset}"></label>
+   <label class="inline-label"><input id="includeIntro" type="checkbox" ${includeIntro?'checked':''}>前奏を最初からきく</label>
+   <label class="field">楽譜のテンポ（BPM）<input id="syncBpm" type="number" min="30" max="240" step="0.1" value="${bpmOverride||scoreFor(activeId).bpm}"></label>`;
+  $('#audioFileName').textContent=audioFilename||'ファイルは端末内で再生します。';
+  if ($('#fileTimingSource')) {
+   $('#fileTimingSource').value=timing.choice;
+   $('#fileTimingLabel').textContent=timing.selected?'使用中：'+timing.selected.name+'。同じ録音ファイルを選んでください。':'使用中：この曲のファイル用の設定。';
+   $('#fileTimingSource').onchange=event=>{
+    state.settings.fileTimingChoices??={};
+    state.settings.fileTimingChoices[activeId]=event.target.value;
+    save();loadTiming();renderAudioOptions();setupEngine();
+   };
+  }
+  $('#audioFile').onchange=event=>{
+   const file=event.target.files[0];
+   if (!file) return;
+   stopPractice();
+   if (audioUrl) URL.revokeObjectURL(audioUrl);
+   audioUrl=URL.createObjectURL(file);
+   audioFilename=file.name;
+   audio.src=audioUrl;
+   audio.load();
+   $('#audioFileName').textContent=audioFilename;
+   setupEngine();updateAudioStatus();
+  };
+  $('#audioOffset').onchange=event=>{
+   audioOffset=Math.min(7200,Math.max(0,Number(event.target.value)||0));
+   persistTiming();setupEngine();
+  };
+  $('#includeIntro').onchange=event=>{
+   includeIntro=event.target.checked;
+   persistTiming();setupEngine();
+  };
+  $('#syncBpm').onchange=event=>{
+   bpmOverride=Math.min(240,Math.max(30,Number(event.target.value)||scoreFor(activeId).bpm));
+   persistTiming();setupEngine();
+  };
+ }
+ updateAudioStatus();
 }
-function setMediaClock(r){mediaClock={time:r.time,rate:r.rate||speed,at:performance.now()-Math.max(0,Math.min(250,Date.now()-(r.sampledAt||Date.now()))),buffering:!!r.buffering};}
-function advancePractice(dt,now){
- if(!engine?.running)return;
- if(introGate!==null&&engine.beat<introGate){engine.advanceTo(Math.min(introGate,engine.beat+Math.max(0,Math.min(dt,.1))*engine.rate));return;}
- if(sourceType==='file'&&audioPlaying){engine.advanceTo(beatAtMediaTime(audio.currentTime,{offset:audioOffset,bpm:bpmOverride||scoreFor(activeId).bpm,startBeat:range==='all'?0:+range}));return;}
- if(sourceType!=='yamaha'){engine.update(dt);return;}
- if(mediaClock&&mediaPlaying&&!mediaWait){const elapsed=mediaClock.buffering?0:Math.min(.6,Math.max(0,(now-mediaClock.at)/1000));engine.advanceTo(beatAtMediaTime(mediaClock.time+elapsed*mediaClock.rate,{offset:audioOffset,bpm:bpmOverride||scoreFor(activeId).bpm,startBeat:range==='all'?0:+range}));}
- if(!mediaPlaying||mediaWait||clockRequest||now-lastClockPoll<250)return;
- const epoch=playbackEpoch;clockRequest=true;lastClockPoll=now;
- sendMedia('status').then(r=>{if(epoch!==playbackEpoch||mediaWait||!mediaPlaying)return;if(r.paused){stopPractice();mediaError='ヤマハの音源が一時停止しました。再開するときは「はじめる」を押してください。';updateAudioStatus();}else setMediaClock(r);}).catch(error=>{if(epoch!==playbackEpoch)return;stopPractice();mediaError=mediaFailure(error);updateAudioStatus();}).finally(()=>{clockRequest=false;});
+
+let audioOffset=0, bpmOverride=null, includeIntro=true, playbackEpoch=0, practiceFresh=true, introGate=null;
+const guidePlayed=new Set(),guideSounds=new Set();
+let activeTimingKey='';
+function loadTiming(){
+ const {key,entry:saved}=resolveTiming(state.settings,activeId,sourceType);
+ activeTimingKey=key;
+ bpmOverride=Number.isFinite(saved?.bpm)?Math.min(240,Math.max(30,saved.bpm)):null;
+ audioOffset=Number.isFinite(saved?.offset)?Math.min(7200,Math.max(0,saved.offset)):0;
+ includeIntro=saved?.includeIntro!==false;
 }
-function updateAudioStatus(){const el=$('#audioStatus');if(!el)return;el.textContent=sourceType==='yamaha'&&mediaError?mediaError:state.settings.input==='mic'?'マイク中は、誤判定を防ぐため音源を流しません。':sourceType==='none'?'ピアノの音を、よくきいてね。':sourceType==='guide'?'アプリの音のガイドを流します。':sourceType==='file'?(audioUrl?'再生・停止を練習の進行と同期します。開始位置を調整できます。':'音源ファイルを選んでください。'):mediaReady?'音源の検出と停止を確認しました。再生できるかは開始時に確認します。最初の音の位置とテンポを合わせてください。「前奏を最初からきく」をオンにすると、前奏中に星が進み、楽譜の始まりで合流します。':'ヤマハで音源を選び、接続確認してください。未確認の間は音源を再生しません。';}
+function persistTiming(){
+ state.settings.timings??={};
+ state.settings.timings[activeTimingKey]={bpm:bpmOverride||scoreFor(activeId).bpm,offset:audioOffset,includeIntro,method:'manual'};
+ save();
+}
+function audioTiming(){
+ return {offset:audioOffset,bpm:bpmOverride||scoreFor(activeId).bpm,startBeat:range==='all'?0:Number(range)};
+}
+function advancePractice(dt){
+ if (!engine?.running) return;
+ if (introGate!==null && engine.beat<introGate) {
+  engine.advanceTo(Math.min(introGate,engine.beat+Math.max(0,Math.min(dt,.1))*engine.rate));
+ } else if (sourceType==='file' && audioPlaying) {
+  engine.advanceTo(beatAtMediaTime(audio.currentTime,audioTiming()));
+ } else {
+  engine.update(dt);
+ }
+}
+function updateAudioStatus(){
+ const status=$('#audioStatus');
+ if (!status) return;
+ if (state.settings.input==='mic') status.textContent='マイク中は音源を流しません。';
+ else if (sourceType==='file') status.textContent=audioFilename?'練習と音源の再生・停止が連動します。':'端末の音源ファイルを選んでください。';
+ else if (sourceType==='guide') status.textContent='譜面の音を端末で鳴らします。';
+ else status.textContent='ピアノの音をよくきいてね。';
+}
+
+let startingPractice=false;
+async function togglePlay(){
+ if (engine?.running) {stopPractice();return;}
+ if (startingPractice) return;
+ startingPractice=true;
+ const requestedId=activeId;
+ try {
+  if (!engine || engine.finished) setupEngine();
+  notationPreview=null;
+  notationRendered='';
+  if (state.settings.input==='midi'&&!connected&&!midi) await connectInput();
+  if (requestedId!==activeId || page!=='practice') return;
+  if (state.settings.input!=='touch'&&!connected) return toast(inputMessage||'ピアノの入力を接続してください。');
+  if (state.settings.input==='mic'&&engine.events.some(event=>event.notes.length>1)) return toast('和音にはUSB MIDIか画面のけんばんを使ってください。');
+  if (!engine.events.some(event=>event.notes.length)) return toast('弾く音があるパートを選んでください。');
+  if (sourceType==='file'&&!audioUrl) return toast('音源ファイルを選んでください。');
+  getContext();
+  const epoch=playbackEpoch;
+  if (sourceType==='file'&&state.settings.input!=='mic') {
+   const cue=playbackStart({beat:engine.beat,...audioTiming(),includeIntro,fresh:practiceFresh});
+   if (practiceFresh) {
+    introGate=cue.beat;
+    engine.beat=Math.min(cue.beat,includeIntro&&range==='all'?-engine.rate:-4);
+    practiceFresh=false;
+   }
+   if (introGate===null||engine.beat>=introGate) {
+    try {
+     await playLocalAudio(cue.time,epoch);
+     if (epoch!==playbackEpoch) return;
+     engine.beat=cue.beat;
+     introGate=null;
+    } catch(error) {
+     if (epoch===playbackEpoch) audioFailed(error);
+     return;
+    }
+   }
+  }
+  engine.start();
+  lastTick=performance.now();
+  if ($('#play')) $('#play').textContent='Ⅱ おやすみ';
+ } finally { startingPractice=false; }
+}
+
+function stopPractice(){
+ playbackEpoch++;
+ for (const sound of guideSounds) {
+  try {sound.stop();} catch {}
+ }
+ guideSounds.clear();
+ engine?.pause();
+ audio.pause();
+ audioPlaying=false;
+ if ($('#play')) $('#play').textContent='▶ はじめる';
+}
+
+let audioPending=false;
+async function playLocalAudio(time,epoch) {
+ audioPending=true;
+ try {
+  audio.currentTime=Math.min(time,Number.isFinite(audio.duration)?audio.duration:time);
+  audio.playbackRate=speed;
+  await audio.play();
+  if (epoch!==playbackEpoch) {audio.pause();return;}
+  audioPlaying=true;
+ } finally {audioPending=false;}
+}
+function audioFailed(error) {
+ stopPractice();
+ practiceFresh=true;
+ toast(error.name==='NotAllowedError'?'音源の再生が許可されませんでした。音源なしやガイドで練習できます。':'音源を再生できません。ファイルの形式を確認してください。');
+}
+function syncAudio(){
+ if (!engine?.running||state.settings.input==='mic'||sourceType!=='file'||audioPending) return;
+ if (introGate!==null&&engine.beat<introGate) return;
+ if (engine.waiting) {
+  audio.pause();
+  audioPlaying=false;
+ } else if (!audioPlaying) {
+  const epoch=playbackEpoch;
+  introGate=null;
+  playLocalAudio(mediaTimeAtBeat(engine.beat,audioTiming()),epoch).catch(error=>{
+   if (epoch===playbackEpoch) audioFailed(error);
+  });
+ }
+}
+
 let keyboardGeometry=new Map(),keyboardLow=60,keyboardHigh=72;
-function setupEngine(){stopPractice();const s=filteredScore();engine=new PracticeEngine(s.events,{mode:practiceMode,bpm:s.bpm,speed,onHit:(note)=>{const key=$(`[data-note="${note}"]`);key?.classList.add('correct');setTimeout(()=>key?.classList.remove('correct'),230);feedbackText=practiceMode==='score'?'音がとれたよ。つぎも楽譜を見よう。':['いいね、その音！','そうそう！','星を みつけたね！'][Math.floor(Math.random()*3)];feedbackUntil=performance.now()+900;},onFinish:finishPractice});completedOnce=false;previousWait=false;practiceFresh=true;introGate=null;lastMetronome=-10;guidePlayed.clear();notationModel=practiceMode==='score'?prepareNotation(s):null;notationRendered='';notationPreview=null;currentStaff=-1;buildKeyboard(s.events);renderStaff();lastTick=performance.now();resizeObserver?.disconnect();resizeObserver=new ResizeObserver(()=>{drawSky();renderStaff();});resizeObserver.observe(practiceMode==='score'?$('#scoreArea'):$('#sky'));cancelAnimationFrame(raf);raf=requestAnimationFrame(tick);}
-function buildKeyboard(events){const ns=events.flatMap(e=>e.notes);const min=ns.length?Math.min(...ns):60,max=ns.length?Math.max(...ns):72;keyboardLow=Math.max(36,min-1);while([1,3,6,8,10].includes(keyboardLow%12))keyboardLow--;keyboardHigh=Math.min(96,Math.max(keyboardLow+12,max+1));while([1,3,6,8,10].includes(keyboardHigh%12))keyboardHigh++;const whites=[];for(let n=keyboardLow;n<=keyboardHigh;n++)if(![1,3,6,8,10].includes(n%12))whites.push(n);const w=100/whites.length;keyboardGeometry=new Map();let html='';for(let n=keyboardLow;n<=keyboardHigh;n++){const black=[1,3,6,8,10].includes(n%12);const index=whites.filter(x=>x<n).length;const left=black?index*w-w*.29:index*w;const width=black?w*.58:w;keyboardGeometry.set(n,{center:left+width/2,left,width,black});html+=`<button class="pkey ${black?'black':'white'}" data-note="${n}" style="left:${left}%;width:${width}%" aria-label="${displayNoteFull(n)}"><span>${labelsVisible()?displayNote(n):''}</span><small>${n===60?'まんなかのド':''}</small></button>`;}$('#keyboard').innerHTML=html;$$('.pkey').forEach(k=>{k.onpointerdown=e=>{if(state.settings.input!=='touch')return;e.preventDefault();k.setPointerCapture(e.pointerId);pointerNotes.set(e.pointerId,+k.dataset.note);noteOn(+k.dataset.note,'touch');};k.onpointerup=k.onpointercancel=e=>{const n=pointerNotes.get(e.pointerId);pointerNotes.delete(e.pointerId);if(![...pointerNotes.values()].includes(n))noteOff(n);};});}
+function setupEngine(){stopPractice();const s=filteredScore();engine=new PracticeEngine(s.events,{mode:practiceMode,bpm:s.bpm,speed,rhythmOnly:!!s.rhythmOnly,onHit:(note)=>{const key=$(`[data-note="${note}"]`);key?.classList.add('correct');setTimeout(()=>key?.classList.remove('correct'),230);feedbackText=s.rhythmOnly?'リズムがとれたね！':practiceMode==='score'?'音がとれたよ。つぎも楽譜を見よう。':['いいね、その音！','そうそう！','星を みつけたね！'][Math.floor(Math.random()*3)];feedbackUntil=performance.now()+900;},onFinish:finishPractice});engine.practiceScore=s;updateTempoCaption();completedOnce=false;practiceFresh=true;introGate=null;lastMetronome=-10;guidePlayed.clear();notationModel=practiceMode==='score'?prepareNotation(s):null;notationRendered='';notationPreview=null;currentStaff=-1;buildKeyboard(s.events);renderStaff();lastTick=performance.now();resizeObserver?.disconnect();resizeObserver=new ResizeObserver(()=>{drawSky();renderStaff();});resizeObserver.observe(practiceMode==='score'?$('#scoreArea'):$('#sky'));cancelAnimationFrame(raf);raf=requestAnimationFrame(tick);}
+function buildKeyboard(events){const ns=events.flatMap(e=>e.notes);const min=ns.length?Math.min(...ns):60,max=ns.length?Math.max(...ns):72;keyboardLow=Math.max(36,min-1);while([1,3,6,8,10].includes(keyboardLow%12))keyboardLow--;keyboardHigh=Math.min(96,Math.max(keyboardLow+12,max+1));while([1,3,6,8,10].includes(keyboardHigh%12))keyboardHigh++;const whites=[];for(let n=keyboardLow;n<=keyboardHigh;n++)if(![1,3,6,8,10].includes(n%12))whites.push(n);const w=100/whites.length;keyboardGeometry=new Map();let html='';for(let n=keyboardLow;n<=keyboardHigh;n++){const black=[1,3,6,8,10].includes(n%12);const index=whites.filter(x=>x<n).length;const left=black?index*w-w*.29:index*w;const width=black?w*.58:w;keyboardGeometry.set(n,{center:left+width/2,left,width,black});html+=`<button class="pkey ${black?'black':'white'}" data-note="${n}" style="left:${left}%;width:${width}%" aria-label="${displayNoteFull(n)}"><span>${labelsVisible()?displayNote(n):''}</span><small>${n===60?'まんなかのド':''}</small></button>`;}$('#keyboard').innerHTML=html;$$('.pkey').forEach(k=>{k.onpointerdown=e=>{if(state.settings.input!=='touch')return;e.preventDefault();k.setPointerCapture(e.pointerId);pointerNotes.set(e.pointerId,+k.dataset.note);noteOn(+k.dataset.note,'touch');};k.onpointerup=k.onpointercancel=k.onlostpointercapture=e=>{const n=pointerNotes.get(e.pointerId);if(n===undefined)return;pointerNotes.delete(e.pointerId);if(![...pointerNotes.values()].includes(n))noteOff(n);};});}
 function getContext(){if(!context)context=new (window.AudioContext||window.webkitAudioContext)();context.resume().catch(()=>{});return context;}
 function tone(n,duration=.7,volume=.1){if(state.settings.input==='mic')return;try{const c=getContext(),o=c.createOscillator(),g=c.createGain();o.type='triangle';o.frequency.value=440*2**((n-69)/12);g.gain.setValueAtTime(0,c.currentTime);g.gain.linearRampToValueAtTime(volume,c.currentTime+.012);g.gain.exponentialRampToValueAtTime(.0001,c.currentTime+duration);o.connect(g).connect(c.destination);o.start();o.stop(c.currentTime+duration+.05);return o;}catch{}}
 function noteOn(note,source='midi'){if(held.has(note))return;held.add(note);heard=displayNoteFull(note);if($('#heard'))$('#heard').textContent=heard;if($('#heardPractice'))$('#heardPractice').textContent='ひいた音：'+heard;$(`[data-note="${note}"]`)?.classList.add('pressed');if(source==='touch'&&state.settings.input!=='mic'){const o=tone(note);if(o)notesPlaying.set(note,o);}if(page==='practice'){const ok=engine?.input(note);if(engine?.running&&!ok&&engine.beat>=0){feedbackText='だいじょうぶ。つぎの音を みてみよう。';feedbackUntil=performance.now()+1100;}renderStaff();}else if(page==='quiz'&&quiz?.kind==='ear')quizAnswer(note);}
 function noteOff(n){held.delete(n);$(`[data-note="${n}"]`)?.classList.remove('pressed');try{notesPlaying.get(n)?.stop();}catch{}notesPlaying.delete(n);}
 const keyNotes={a:60,w:61,s:62,e:63,d:64,f:65,t:66,g:67,y:68,h:69,u:70,j:71,k:72};
-document.addEventListener('keydown',e=>{if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)||e.ctrlKey||e.metaKey||e.repeat||state.settings.input!=='touch')return;if(page==='quiz'&&quiz?.kind==='rhythm'&&e.code==='Space'){e.preventDefault();rhythmTap();return;}const n=keyNotes[e.key.toLowerCase()];if(n&&['practice','quiz'].includes(page)){e.preventDefault();noteOn(n,'touch');}});document.addEventListener('keyup',e=>{const n=keyNotes[e.key.toLowerCase()];if(n)noteOff(n);});window.addEventListener('blur',()=>{[...held].forEach(noteOff);});
-async function connectInput(){disconnectInput();const epoch=inputEpoch;try{const mode=state.settings.input;if(mode==='touch'){inputMessage='画面のけんばん、または A S D F G H J K で弾けます。';connected=false;}else if(mode==='midi'){if(!navigator.requestMIDIAccess)throw Error('このブラウザーはMIDI非対応です。WindowsのEdge／Chromeを使ってください。');const access=await navigator.requestMIDIAccess({sysex:false});if(epoch!==inputEpoch)return;midi=access;const attach=()=>{[...held].forEach(noteOff);const ports=[...access.inputs.values()].filter(p=>p.state==='connected');connected=!!ports.length;inputMessage=connected?'MIDI接続：'+ports.map(p=>p.name).join('、'):'MIDI機器がありません。USB TO HOST接続と電源を確認してください。';access.inputs.forEach(p=>{p.onmidimessage=p.state==='connected'?e=>{if(epoch!==inputEpoch)return;const [s,n,v]=e.data,type=s&0xf0;if(type===144&&v>0)noteOn(n);else if(type===128||type===144)noteOff(n);else if(type===176&&[120,123].includes(n))[...held].forEach(noteOff);}:null;});if(!connected)stopPractice();updateTop();if($('#inputStatus'))$('#inputStatus').textContent=inputMessage;};access.onstatechange=attach;attach();}else{if(!navigator.mediaDevices?.getUserMedia)throw Error('このブラウザーではマイクを利用できません。HTTPSまたはlocalhostで開いてください。');audio.pause();sendMedia('pause').catch(()=>{});sourceType='none';const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});if(epoch!==inputEpoch){stream.getTracks().forEach(t=>t.stop());return;}const c=getContext(),source=c.createMediaStreamSource(stream),analyser=c.createAnalyser();analyser.fftSize=4096;source.connect(analyser);mic={stream,source,analyser};const buffer=new Float32Array(4096);let candidate=null,stable=0,silence=0,last=0,heldMic=null;function listen(now){if(epoch!==inputEpoch)return;if(now-last>35){last=now;analyser.getFloatTimeDomainData(buffer);const r=detectPitch(buffer,c.sampleRate,.012);if(r.note===null){stable=0;candidate=null;if(++silence>=3){if(heldMic!==null)noteOff(heldMic);heldMic=null;}}else{silence=0;stable=candidate===r.note?stable+1:1;candidate=r.note;if(stable>=2&&heldMic!==candidate){if(heldMic!==null)noteOff(heldMic);heldMic=candidate;noteOn(candidate,'mic');}}}micFrame=requestAnimationFrame(listen);}micFrame=requestAnimationFrame(listen);stream.getAudioTracks().forEach(t=>t.onended=()=>{if(epoch===inputEpoch){disconnectInput();toast('マイクが切れました。再接続してください。');}});connected=true;inputMessage='マイク接続中。1音ずつ、音を切って弾いてください。和音は判定できません。';}updateTop();if($('#inputStatus'))$('#inputStatus').textContent=inputMessage;}catch(e){disconnectInput();inputMessage=e.name==='NotAllowedError'?'接続が許可されませんでした。ブラウザーのサイト設定を確認してください。':e.message;if($('#inputStatus'))$('#inputStatus').textContent=inputMessage;toast(inputMessage);}}
-function disconnectInput(){stopPractice();inputEpoch++;cancelAnimationFrame(micFrame);if(mic){mic.stream.getTracks().forEach(t=>t.stop());mic.source.disconnect();mic=null;}if(midi){midi.inputs.forEach(p=>p.onmidimessage=null);midi.onstatechange=null;midi=null;}[...held].forEach(noteOff);connected=false;inputMessage='入力を切断しました。';updateTop();}
-let startingPractice=false;
-async function togglePlay(){
- if(engine?.running){stopPractice();return;}
- if(startingPractice||alignmentBusy)return toast('音源の準備・照合が終わるまでお待ちください。');
- startingPractice=true;const requestedId=activeId;
- try{
-  if(!engine||engine.finished)setupEngine();notationPreview=null;notationRendered='';
-  if(state.settings.input!=='touch'&&!connected)return toast('先にピアノの入力を接続してください。');
-  if(state.settings.input==='mic'&&engine.events.some(e=>e.notes.length>1))return toast('和音の練習にはMIDIか画面入力を使ってください。');
-  if(sourceType==='file'&&!audioUrl)return toast('音源ファイルを選んでください。');
-  if(!engine.events.some(e=>e.notes.length))return toast('このパートに弾く音がありません。別のパートを選んでください。');
-  if(sourceType==='yamaha')await autoAlignSong({automatic:true});
-  if(requestedId!==activeId||page!=='practice')return;
-  const epoch=playbackEpoch;getContext();mediaError='';updateAudioStatus();
-  if(sourceType==='yamaha'&&state.settings.input!=='mic'){
-   try{const r=await sendMedia('status');if(!r.controllable)throw Error('音源を操作できません。');await sendMedia('pause');mediaReady=true;}
-   catch(error){mediaError=mediaFailure(error);updateAudioStatus();return toast('音源の準備ができません。音源欄を確認してください。');}
-  }
-  if(epoch!==playbackEpoch)return;
-  if(['yamaha','file'].includes(sourceType)&&state.settings.input!=='mic'){
-   const start=playbackStart({beat:engine.beat,offset:audioOffset,bpm:bpmOverride||scoreFor(activeId).bpm,startBeat:range==='all'?0:+range,includeIntro,fresh:practiceFresh});
-   try{
-    if(practiceFresh){introGate=start.beat;const withIntro=includeIntro&&range==='all';engine.beat=Math.min(start.beat,withIntro?-engine.rate:-4);practiceFresh=false;}
-    if(introGate===null||engine.beat>=introGate){
-     if(sourceType==='yamaha'){const r=await sendMedia('seekplay',{time:start.time,rate:speed});if(epoch!==playbackEpoch)return;setMediaClock(r);mediaPlaying=true;}
-     else{audio.currentTime=start.time;audio.playbackRate=speed;await audio.play();if(epoch!==playbackEpoch){audio.pause();return;}audioPlaying=true;}
-     engine.beat=start.beat;introGate=null;
+document.addEventListener('keydown',e=>{if(/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)||e.ctrlKey||e.metaKey||e.repeat||state.settings.input!=='touch')return;if(page==='quiz'&&quiz?.kind==='rhythm'&&e.code==='Space'){e.preventDefault();rhythmTap();return;}const n=keyNotes[e.key.toLowerCase()];if(n&&['practice','quiz'].includes(page)){e.preventDefault();noteOn(n,'touch');}});document.addEventListener('keyup',e=>{const n=keyNotes[e.key.toLowerCase()];if(n)noteOff(n);});window.addEventListener('blur',()=>{midi?.releaseAll();pointerNotes.clear();[...held].forEach(noteOff);});
+function updateInputStatus(){
+ if ($('#inputStatus')) $('#inputStatus').textContent=inputMessage;
+ if ($('#inputSettings')) $('#inputSettings').textContent=connected?'🎹 入力せつぞく中':'🎹 ピアノをつなぐ';
+}
+async function connectInput(){
+ disconnectInput();
+ const epoch=inputEpoch;
+ try {
+  const mode=state.settings.input;
+  if (mode==='touch') {
+   inputMessage='画面のけんばんで練習できます。';
+  } else if (mode==='midi') {
+   if (!navigator.requestMIDIAccess) throw Error('Web MIDIが使えません。ChromeのHTTPS版を開いてください。');
+   midi=new MidiInput({
+    requestAccess:options=>navigator.requestMIDIAccess(options),
+    noteOn,noteOff,
+    onPorts:ports=>{
+     const wasConnected=connected;
+     connected=ports.length>0;
+     if (wasConnected&&!connected) stopPractice();
+     inputMessage=connected?'MIDI接続中：'+ports.map(port=>port.name||'電子ピアノ').join('、'):'ピアノが見つかりません。電源とUSBケーブルを確認してください。';
+     updateTop();updateInputStatus();
     }
-   }catch(error){if(sourceType==='yamaha')await sendMedia('pause').catch(()=>{});else audio.pause();mediaPlaying=false;audioPlaying=false;mediaClock=null;mediaError=mediaFailure(error);updateAudioStatus();return toast('音源の準備に失敗しました。音源欄を確認してください。');}
+   });
+   inputMessage='ピアノを探しています…';
+   updateInputStatus();
+   await midi.open();
+   if (epoch!==inputEpoch) return;
+  } else {
+   await connectMicrophone(epoch);
   }
-  engine.start();lastTick=performance.now();if($('#play'))$('#play').textContent='Ⅱ おやすみ';previousWait=false;
- }finally{startingPractice=false;}
+  if (epoch!==inputEpoch) return;
+  updateTop();updateInputStatus();
+ } catch(error) {
+  if (epoch!==inputEpoch) return;
+  disconnectInput();
+  inputMessage=['NotAllowedError','SecurityError'].includes(error.name)
+   ?'接続が許可されませんでした。Chromeのサイト設定と保護者の設定を確認してください。'
+   :error.message;
+  updateTop();updateInputStatus();
+ }
 }
 
-function stopPractice(){playbackEpoch++;mediaClock=null;for(const sound of guideSounds){try{sound.stop();}catch{}}guideSounds.clear();engine?.pause();audio.pause();audioPlaying=false;mediaWait=false;if(sourceType==='yamaha')sendMedia('pause').catch(()=>{});mediaPlaying=false;previousWait=false;$('#embedArea')?.replaceChildren();if($('#play'))$('#play').textContent='▶ はじめる';}
-function tick(now){const dt=(now-lastTick)/1000;lastTick=now;if(page!=='practice')return;advancePractice(dt,now);if(engine?.running){const b=Math.floor(engine.beat);if(b!==lastMetronome){lastMetronome=b;if(state.settings.input!=='mic'&&(b<0&&(!['yamaha','file'].includes(sourceType)||introGate!==null&&engine.beat<introGate)||practiceMode==='score'&&state.settings.scoreMetronome))tone(b<0?84:76,.06,.035);}if(sourceType==='guide'&&state.settings.input!=='mic'&&engine.beat>=0){engine.events.forEach((e,i)=>{if(e.beat>engine.beat||guidePlayed.has(i))return;guidePlayed.add(i);for(const n of e.notes){const sound=tone(n,Math.min(5,(e.noteDurations?.[n]??e.duration)/engine.rate),.045);if(sound){guideSounds.add(sound);sound.onended=()=>guideSounds.delete(sound);}}});}syncAudio();}drawSky();updatePracticeUI(now);raf=requestAnimationFrame(tick);}
-function updatePracticeUI(now){if(!engine||!$('#hitCount'))return;$('#hitCount').textContent=engine.result().hits;$('#progress').style.width=Math.max(0,Math.min(100,engine.beat/engine.end*100))+'%';const i=engine.expected,e=engine.events[i];$('#position').textContent=engine.beat<0&&['yamaha','file'].includes(sourceType)?`前奏をきこう · あと ${Math.ceil(-engine.beat/engine.rate)} 秒`:engine.beat<0?`${Math.ceil(-engine.beat)} · いっしょに かぞえよう`:`${Math.min(Math.floor(engine.beat/filteredScore().meter)+1,Math.ceil(engine.end/filteredScore().meter))} 小節 / ${Math.ceil(engine.end/filteredScore().meter)} 小節`;
+function disconnectInput(){
+ stopPractice();
+ inputEpoch++;
+ cancelAnimationFrame(micFrame);
+ if (mic) {
+  mic.stream.getTracks().forEach(track=>track.stop());
+  mic.source.disconnect();
+  mic=null;
+ }
+ midi?.close();
+ midi=null;
+ pointerNotes.clear();
+ for (const note of held) noteOff(note);
+ connected=false;
+ inputMessage='入力を切断しました。';
+ updateTop();updateInputStatus();
+}
+function connectFromPractice(){
+ if (state.settings.input==='midi'&&!connected) {
+  connectInput().then(()=>{if(!connected&&page==='practice') toast(inputMessage);});
+ } else navigate('settings');
+}
+
+async function connectMicrophone(epoch){if(!navigator.mediaDevices?.getUserMedia)throw Error('このブラウザーではマイクを利用できません。HTTPSまたはlocalhostで開いてください。');audio.pause();sourceType='none';const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});if(epoch!==inputEpoch){stream.getTracks().forEach(t=>t.stop());return;}const c=getContext(),source=c.createMediaStreamSource(stream),analyser=c.createAnalyser();analyser.fftSize=4096;source.connect(analyser);mic={stream,source,analyser};const buffer=new Float32Array(4096);let candidate=null,stable=0,silence=0,last=0,heldMic=null;function listen(now){if(epoch!==inputEpoch)return;if(now-last>35){last=now;analyser.getFloatTimeDomainData(buffer);const r=detectPitch(buffer,c.sampleRate,.012);if(r.note===null){stable=0;candidate=null;if(++silence>=3){if(heldMic!==null)noteOff(heldMic);heldMic=null;}}else{silence=0;stable=candidate===r.note?stable+1:1;candidate=r.note;if(stable>=2&&heldMic!==candidate){if(heldMic!==null)noteOff(heldMic);heldMic=candidate;noteOn(candidate,'mic');}}}micFrame=requestAnimationFrame(listen);}micFrame=requestAnimationFrame(listen);stream.getAudioTracks().forEach(t=>t.onended=()=>{if(epoch===inputEpoch){disconnectInput();toast('マイクが切れました。再接続してください。');}});connected=true;inputMessage='マイク接続中。1音ずつ、音を切って弾いてください。和音は判定できません。';
+}
+function tick(now){const dt=(now-lastTick)/1000;lastTick=now;if(page!=='practice')return;advancePractice(dt,now);if(engine?.running){const b=Math.floor(engine.beat);if(b!==lastMetronome){lastMetronome=b;if(state.settings.input!=='mic'&&(b<0&&(sourceType!=='file'||introGate!==null&&engine.beat<introGate)||practiceMode==='score'&&state.settings.scoreMetronome))tone(b<0?84:76,.06,.035);}if(sourceType==='guide'&&state.settings.input!=='mic'&&engine.beat>=0){engine.events.forEach((e,i)=>{if(e.beat>engine.beat||guidePlayed.has(i))return;guidePlayed.add(i);for(const n of e.notes){const sound=scoreFor(activeId).rhythmOnly?tone(76,.06,.045):tone(n,Math.min(5,(e.noteDurations?.[n]??e.duration)/engine.rate),.045);if(sound){guideSounds.add(sound);sound.onended=()=>guideSounds.delete(sound);}}});}syncAudio();}drawSky();updatePracticeUI(now);raf=requestAnimationFrame(tick);}
+function updatePracticeUI(now){if(!engine||!$('#hitCount'))return;$('#hitCount').textContent=engine.result().hits;$('#progress').style.width=Math.max(0,Math.min(100,engine.beat/engine.end*100))+'%';const i=engine.expected,e=engine.events[i];$('#position').textContent=engine.beat<0&&['yamaha','file'].includes(sourceType)?`前奏をきこう · あと ${Math.ceil(-engine.beat/engine.rate)} 秒`:engine.beat<0?`${Math.ceil(-engine.beat)} · いっしょに かぞえよう`:`${Math.min(Math.floor(engine.beat/engine.practiceScore.meter)+1,Math.ceil(engine.end/engine.practiceScore.meter))} 小節 / ${Math.ceil(engine.end/engine.practiceScore.meter)} 小節`;
  const feedback=engine.beat<0&&engine.running?(['yamaha','file'].includes(sourceType)?'前奏をきいて、星をまとう。':'いち、に、さん、し。'):engine.waiting?'この音を ひいたら、つぎへすすむよ。':now<feedbackUntil?feedbackText:engine.running?'いいペース。音を きいてみよう。':'じゅんびができたら、はじめるをおしてね。';if(practiceMode==='score'){updateNotationPlayback(now);return;}if($('#gameFeedback').textContent!==feedback)$('#gameFeedback').textContent=feedback;
- $('#nextNote').textContent=e?(state.settings.labels?e.notes.map(displayNote).join('・'):'♪'):'おしまい';$('#fingerNote').textContent=e&&state.settings.fingers&&e.fingers?.length?`${filteredScore().hand} · ゆび ${e.fingers.join('・')}`:'';
- $$('.pkey').forEach(k=>k.classList.toggle('target',!!e&&e.notes.includes(+k.dataset.note)));const idx=i<0?engine.events.length-1:i;if(currentStaff!==idx){currentStaff=idx;renderStaff();}}
+ $('#nextNote').textContent=e?(scoreFor(activeId).rhythmOnly?'好きな鍵盤':state.settings.labels?e.notes.map(displayNote).join('・'):'♪'):'おしまい';$('#fingerNote').textContent=e&&state.settings.fingers&&e.fingers?.length?`${engine.practiceScore.hand} · ゆび ${e.fingers.join('・')}`:'';
+ $$('.pkey').forEach(k=>k.classList.toggle('target',!!e&&!scoreFor(activeId).rhythmOnly&&e.notes.includes(+k.dataset.note)));const idx=i<0?engine.events.length-1:i;if(currentStaff!==idx){currentStaff=idx;renderStaff();}}
 let currentStaff=-1;
 let notationModel=null,notationRendered='',notationPreview=null,notationActiveSystem=-1;
+function partCaption(score){
+ return score.middleEvents?({right:'① 上のパート',middle:'② 真ん中のパート',left:'③ 下のパート',all:'①と③'}[part]):score.hand;
+}
 function updateTempoCaption(){
  if(page!=='practice')return;const score=scoreFor(activeId);
- const caption=$('.practice-head p');if(caption)caption.textContent=`${score.source} · ${bpmOverride||score.bpm} BPM · ${score.hand}`;
+ const caption=$('.practice-head p');if(caption)caption.textContent=`${score.source} · ${bpmOverride||score.bpm} BPM · ${partCaption(score)}`;
  for(const id of ['scoreBpm','syncBpm'])if($('#'+id))$('#'+id).value=bpmOverride||score.bpm;
 }
 function setupNotationUI(){
@@ -164,9 +669,9 @@ function setupNotationUI(){
  $('.game-help').innerHTML='<span>音源なしでも同じように採点できます。</span><span>タイでつながった音は弾き直しません。</span>';
  $('#modeHelp').textContent='金色の線は拍に合わせて進みます。まちがえても止まらず、さいごまでひこう。楽譜は練習用に組み直しています。強弱・指使い・スラーは教科書も見て確かめてね。';
  $('.now-card').innerHTML=`<span class="eyebrow">YOUR PERFORMANCE</span><h3>いまの演奏</h3><div id="nextNote" class="now-note">0 / 0</div><div id="fingerNote" class="finger-note">さいごに点数が出るよ。</div><p id="heardPractice">ひいた音：${esc(heard)}</p><button id="inputSettings">🎹 ${connected?'入力せつぞく中':'ピアノをつなぐ'}</button>`;
- const tempo=document.createElement('label');tempo.className='field';tempo.innerHTML=`テンポ<input id="scoreBpm" type="number" min="30" max="200" step="1" value="${bpmOverride||scoreFor(activeId).bpm}">`;
+ const tempo=document.createElement('label');tempo.className='field';tempo.innerHTML=`テンポ<input id="scoreBpm" type="number" min="30" max="240" step="0.1" value="${bpmOverride||scoreFor(activeId).bpm}">`;
  $('.game-toolbar').insertBefore(tempo,$('#fullScreen'));
- $('#scoreBpm').onchange=e=>{stopPractice();bpmOverride=Math.max(30,Math.min(200,Math.round(+e.target.value||80)));e.target.value=bpmOverride;state.settings.timings||={};state.settings.timings[activeId]={bpm:bpmOverride,offset:audioOffset,includeIntro,method:'manual'};save();refreshTimingLabel();updateTempoCaption();setupEngine();};
+ $('#scoreBpm').onchange=e=>{stopPractice();bpmOverride=Math.max(30,Math.min(240,+e.target.value||80));e.target.value=bpmOverride;persistTiming();updateTempoCaption();setupEngine();};
  const click=document.createElement('label');click.className='inline-label score-click';click.innerHTML=`<input id="scoreClick" type="checkbox" ${state.settings.scoreMetronome?'checked':''}>拍の音をつける`;
  $('.notation-pages').after(click);$('#scoreClick').onchange=e=>{state.settings.scoreMetronome=e.target.checked;save();};
  for(const [id,delta] of [['scorePrev',-1],['scoreNext',1]])$('#'+id).onclick=()=>{if(engine?.running)return;const info=notationPage(notationModel,engine.beat,$('#scoreArea').clientWidth,notationPreview);notationPreview=info.page+delta;notationRendered='';renderScoreReading();updateNotationPlayback(performance.now());};
@@ -203,6 +708,7 @@ function renderStaff(){
  if(!$('#scoreArea')||!engine)return;
  if(practiceMode==='score'){renderScoreReading();return;}
  const idx=Math.max(0,engine.expected),count=$('#scoreArea').clientWidth<450?4:8,start=Math.floor(idx/count)*count,shown=engine.events.slice(start,start+count);
+ if(scoreFor(activeId).rhythmOnly){const width=480,step=width/Math.max(4,shown.length);let svg=`<svg class="score-svg" viewBox="0 0 ${width} 100" role="img" aria-label="音の高さのないリズム譜"><line x1="10" y1="53" x2="470" y2="53" stroke="#a4ad9e"/>`;shown.forEach((e,i)=>{const x=step*i+step/2;if(i===idx-start)svg+=`<rect x="${x-20}" y="8" width="40" height="82" rx="9" fill="#f6eed8"/>`;if(e.notes.length)svg+=`<path d="M${x-6} 47l12 12m0-12l-12 12M${x+6} 53v-29" stroke="#3c534a" stroke-width="2" fill="none"/>`;});$('#scoreArea').innerHTML=svg+'</svg>';return;}
  const left=voiceEvents(engine.events,'left'),right=voiceEvents(engine.events,'right');
  const leftNotes=left.flatMap(e=>e.notes),rightNotes=right.flatMap(e=>e.notes),hasLeft=leftNotes.length>0,hasRight=rightNotes.length>0;
  const leftClef=scoreFor(activeId).leftClef||(leftNotes.length&&leftNotes.reduce((a,n)=>a+n,0)/leftNotes.length>=60?'treble':'bass');
@@ -210,15 +716,31 @@ function renderStaff(){
  else{$('.practice-layout').classList.remove('has-grand');$('#scoreArea').innerHTML=staffSvg(shown,idx-start,state.settings.labels,part==='left'||!hasRight?leftClef:'treble');}
 }
 
-function drawSky(){const canvas=$('#sky');if(!canvas||!engine)return;const rect=canvas.getBoundingClientRect(),dpr=Math.min(devicePixelRatio||1,2);if(canvas.width!==Math.round(rect.width*dpr)||canvas.height!==Math.round(rect.height*dpr)){canvas.width=Math.round(rect.width*dpr);canvas.height=Math.round(rect.height*dpr);}const c=canvas.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);const w=rect.width,h=rect.height;c.clearRect(0,0,w,h);for(let i=0;i<28;i++){c.globalAlpha=.12+(i%4)*.04;c.fillStyle='#e0ead5';c.beginPath();c.arc((i*97+19)%w,(i*61+7)%h,1,0,Math.PI*2);c.fill();}c.globalAlpha=1;for(const g of keyboardGeometry.values()){if(!g.black){c.strokeStyle='#cae4cb0b';c.beginPath();c.moveTo(g.left/100*w,0);c.lineTo(g.left/100*w,h);c.stroke();}}const beat=engine.beat,line=h-13,px=48;engine.events.forEach((e,i)=>{const delta=e.beat-beat;if(delta>7||delta<-.8)return;const y=line-delta*px;e.notes.forEach(n=>{if(engine.hits.get(i)?.has(n))return;const g=keyboardGeometry.get(n);if(!g)return;const x=g.center/100*w;const color=engine.missed.has(i)?'#7e9695':notesForPart(e,'left').includes(n)?'#a9d8cb':'#f3d584';const length=Math.max(0,(e.noteDurations?.[n]??e.duration)*px-20);c.fillStyle=color+'45';c.beginPath();c.roundRect(x-6,y-length,12,length+2,6);c.fill();c.fillStyle=color;c.shadowColor=color;c.shadowBlur=engine.waiting?15:4;c.beginPath();for(let j=0;j<10;j++){const a=-Math.PI/2+j*Math.PI/5,r=j%2===0?13:6;const xx=x+Math.cos(a)*r,yy=y+Math.sin(a)*r;if(!j)c.moveTo(xx,yy);else c.lineTo(xx,yy);}c.closePath();c.fill();c.shadowBlur=0;});});}
+function drawSky(){const canvas=$('#sky');if(!canvas||!engine)return;const rect=canvas.getBoundingClientRect(),dpr=Math.min(devicePixelRatio||1,2);if(canvas.width!==Math.round(rect.width*dpr)||canvas.height!==Math.round(rect.height*dpr)){canvas.width=Math.round(rect.width*dpr);canvas.height=Math.round(rect.height*dpr);}const c=canvas.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);const w=rect.width,h=rect.height;c.clearRect(0,0,w,h);for(let i=0;i<28;i++){c.globalAlpha=.12+(i%4)*.04;c.fillStyle='#e0ead5';c.beginPath();c.arc((i*97+19)%w,(i*61+7)%h,1,0,Math.PI*2);c.fill();}c.globalAlpha=1;for(const g of keyboardGeometry.values()){if(!g.black){c.strokeStyle='#cae4cb0b';c.beginPath();c.moveTo(g.left/100*w,0);c.lineTo(g.left/100*w,h);c.stroke();}}const beat=engine.beat,line=h-13,px=48;engine.events.forEach((e,i)=>{const delta=e.beat-beat;if(delta>7||delta<-.8)return;const y=line-delta*px;e.notes.forEach(n=>{if(engine.hits.get(i)?.has(n))return;const g=keyboardGeometry.get(n);if(!g)return;const x=scoreFor(activeId).rhythmOnly?w/2:g.center/100*w;const color=engine.missed.has(i)?'#7e9695':notesForPart(e,'left').includes(n)?'#a9d8cb':'#f3d584';const length=Math.max(0,(e.noteDurations?.[n]??e.duration)*px-20);c.fillStyle=color+'45';c.beginPath();c.roundRect(x-6,y-length,12,length+2,6);c.fill();c.fillStyle=color;c.shadowColor=color;c.shadowBlur=engine.waiting?15:4;c.beginPath();for(let j=0;j<10;j++){const a=-Math.PI/2+j*Math.PI/5,r=j%2===0?13:6;const xx=x+Math.cos(a)*r,yy=y+Math.sin(a)*r;if(!j)c.moveTo(xx,yy);else c.lineTo(xx,yy);}c.closePath();c.fill();c.shadowBlur=0;});});}
 function finishPractice(result){
- if(completedOnce)return;completedOnce=true;stopPractice();
- const earned=practiceMode!=='wait'&&result.accuracy>=85?2:1;
- record('piano',titleOf(activeId),{...result,id:activeId,mode:practiceMode,input:state.settings.input,stars:earned,speed,range,part,audioSource:sourceType});
- $('#resultTitle').textContent=practiceMode==='score'?'さいごまで、おつかれさま！':result.accuracy>=85?'きょうも、できたね！':'さいごまで、がんばったね！';
- if(practiceMode==='score'){
-  $('#resultBody').innerHTML=`<p>${esc(child())}の「${esc(titleOf(activeId))}」</p><div class="performance-score"><b>${result.score}</b><span> / 100 点</span></div><div class="result-metrics"><span><b>${result.pitchScore}<small>点</small></b>音の正確さ</span><span><b>${result.timingScore}<small>点</small></b>タイミング</span></div><p class="performance-detail">ひけた音 ${result.hits} / ${result.total}　・　弾けなかった音 ${result.missed}<br>余分な音 ${result.wrong}　・　早め ${result.early}　・　遅め ${result.late}</p><p>＋${earned} ✦　${result.score>=85?'いいリズムで、楽譜をたどれたね。':result.timingScore<result.pitchScore?'つぎは、すこしゆっくりで拍をそろえてみよう。':'むずかしいところを、片手ずつ練習してみよう。'}</p><details class="score-explanation"><summary>点数の見方</summary><p>総合点＝音の正確さ70％＋タイミング30％。音の正確さは弾けた音の割合で、余分に弾いた音があると下がります。タイミングは拍からのずれで計算し、弾けなかった音は0点です。速さを変えても同じ拍の幅で評価します。長さ・強弱・指使い・ペダル・表現は採点に含みません。</p></details>`;
- }else $('#resultBody').innerHTML=`<p>${esc(child())}の「${esc(titleOf(activeId))}」</p><strong>＋${earned} ✦</strong><div class="result-metrics"><span><b>${result.hits}/${result.total}</b>あつめた音</span><span><b>${result.accuracy}%</b>ひけた音</span></div><p>${practiceMode==='wait'?'できたら「楽譜で ひく・採点」に進んでみよう。':'むずかしかったところは、ゆっくりの「まつ」で練習しよう。'}</p>`;
+ if(completedOnce)return;
+ completedOnce=true;
+ stopPractice();
+ const waiting=practiceMode==='wait';
+ const rhythmOnly=!!scoreFor(activeId).rhythmOnly;
+ const earned=!waiting&&result.accuracy>=85?2:1;
+ const points=waiting?result.pitchScore:result.score;
+ const pitchLabel=rhythmOnly?'リズムの正確さ':'音の正確さ';
+ const timingMetric=waiting?'':`<span><b>${result.timingScore}<small>点</small></b>タイミング</span>`;
+ const timingDetail=waiting?'':`　・　早め ${result.early}　・　遅め ${result.late}`;
+ const explanation=waiting
+  ? '「まつ」では正しく押せた割合を採点します。ちがう鍵盤や余分な入力は減点し、タイミングは採点しません。'
+  : `総合点は${pitchLabel}70％とタイミング30％です。余分に押した音があると正確さの点が下がります。タイミングは拍からのずれで計算し、弾けなかった音は0点です。`;
+ const next=waiting?'できたら「星で とおす・採点」でタイミングも練習しよう。'
+  :points>=85?'いいリズムで、さいごまでひけたね。':'つぎは、すこしゆっくりで拍をそろえてみよう。';
+ record('piano',titleOf(activeId),{...result,id:activeId,mode:practiceMode,input:state.settings.input,stars:earned,speed,range,part,audioSource:sourceType,...(assignedScore?{ensemble:true}:{})});
+ $('#resultTitle').textContent=points>=85?'きょうも、できたね！':'さいごまで、がんばったね！';
+ $('#resultBody').innerHTML=`<p>${esc(child())}の「${esc(titleOf(activeId))}」${assignedScore?' · 左手の和音のみ担当音に変更':''}</p>
+  <div class="performance-score"><b>${points}</b><span> / 100 点</span></div>
+  <div class="result-metrics"><span><b>${result.pitchScore}<small>点</small></b>${pitchLabel}</span>${timingMetric}</div>
+  <p class="performance-detail">ひけた音 ${result.hits} / ${result.total}　・　弾けなかった音 ${result.missed}<br>余分な音 ${result.wrong}${timingDetail}</p>
+  <p>＋${earned} ✦　${next}</p>
+  <details class="score-explanation"><summary>点数の見方</summary><p>${rhythmOnly?'好きな鍵盤を押すリズム練習です。':''}${explanation}長さ・強弱・指使いは採点に含みません。</p></details>`;
  $('#result').showModal();
 }
 $('#resultAgain').onclick=()=>{$('#result').close();if(page==='practice')setupEngine();else startQuiz(quiz?.kind||'reading');};$('#resultClose').onclick=()=>{$('#result').close();navigate('home');};
@@ -230,36 +752,13 @@ function quizAnswer(n){if(!quiz||quiz.busy)return;const ok=n===quiz.answer;if(!o
 function rhythmExample(){if(!quiz||quiz.busy)return;if(state.settings.input==='mic')return toast('リズムの練習は画面入力で使ってください。');quiz.busy=true;quiz.notes=[];$('#rhythmStart').disabled=true;$('#rhythmPad').disabled=true;const start=performance.now()+300;for(let i=0;i<4;i++)quizTimers.push(setTimeout(()=>{tone(79,.1,.08);if($('#quizStatus'))$('#quizStatus').textContent=`${i+1} · きいてね`;},300+i*750));quizTimers.push(setTimeout(()=>{if(!quiz)return;quiz.rhythmTarget=start+4*750;quiz.busy=false;$('#rhythmPad').disabled=false;$('#quizStatus').textContent='つぎは きみのばん。ポン、ポン！';},300+3*750+300));}
 function rhythmTap(){if(!quiz||quiz.busy||!quiz.rhythmTarget||$('#rhythmPad')?.disabled)return;const at=performance.now();quiz.notes.push(at);tone(72,.09,.08);$('#quizStatus').textContent=`${quiz.notes.length} / 4`;if(quiz.notes.length===4){const errors=quiz.notes.map((t,i)=>Math.abs(t-(quiz.rhythmTarget+i*750)));const ok=errors.filter(e=>e<250).length;quiz.round++;quiz.correct+=ok>=3?1:0;quiz.busy=true;$('#rhythmPad').disabled=true;$('#quizStatus').textContent=ok>=3?'いいリズム！':'もういちど、おなじ速さを きいてみよう。';if(quiz.round>=5)quizTimers.push(setTimeout(finishQuiz,900));else quizTimers.push(setTimeout(()=>{if(!quiz)return;quiz.busy=false;quiz.rhythmTarget=null;$('#rhythmStart').disabled=false;$('#quizCount').textContent=`${quiz.round+1} / 5 · ${child()}`;},1000));}}
 function finishQuiz(){if(!quiz)return;const kind=quiz.kind;record(kind,({reading:'おんぷのたからさがし',ear:'おみみのたんけん',rhythm:'リズムのおさんぽ'})[kind],{correct:quiz.correct,total:5});$('#resultTitle').textContent='ちいさな ぼうけん、だいせいこう。';$('#resultBody').innerHTML='<strong>＋1 ✦</strong><p>よく見て、よくきけたね。つぎは曲をひいてみよう。</p>';$('#result').showModal();quiz.busy=true;}
-function setHomework(hw){if(!hw.text?.trim()||!/^\d{4}-\d{2}-\d{2}$/.test(hw.lessonDate))return;state.homework={text:hw.text.slice(0,40000),lessonDate:hw.lessonDate,fetchedAt:Date.now(),source:hw.source||'ヤマハ連携',book:hw.book||0};save();toast('宿題を取り込みました。きょうのおすすめに表示します。');}
-function refreshHomework(){window.postMessage({channel,direction:'to-extension',type:'HOMEWORK_REFRESH'},location.origin);if(!bridgeReady){window.open(HOMEWORK_URL,'yamaha-homework','width=620,height=780');toast('Windows連携ヘルパーを設定するか、宿題本文を貼り付けてください。');}else toast('ヤマハの最新の宿題を確認しています…');}
-function helperStatusText(){return bridgeReady?`Windows連携ヘルパー接続中（${bridgeVersion?'v'+bridgeVersion:'旧版'}）`:(bridgeError||'ヘルパー未接続。拡張機能を入れたChromeでアプリとヤマハをF5で再読み込みしてください。');}
-function updateHelperStatus(){if($('#bridgeStatus'))$('#bridgeStatus').textContent=helperStatusText();if(sourceType==='yamaha')renderAudioOptions();}
-function probeHelper(){
- stopPractice();clearTimeout(bridgeCheckTimer);bridgeReady=false;bridgeCanOpen=false;mediaReady=false;bridgeError='Chromeの連携ヘルパーからの応答を確認しています…';updateHelperStatus();
- window.postMessage({channel,direction:'to-extension',type:'HELLO'},location.origin);
- bridgeCheckTimer=setTimeout(()=>{if(bridgeReady)return;bridgeError='ヘルパーの応答がありません。同じChrome・同じプロフィールでアプリとヤマハを開き、両方をF5で再読み込みしてください。';updateHelperStatus();},3000);
-}
-function openMedia(url){
- stopPractice();mediaReady=false;
- if(bridgeReady&&bridgeCanOpen){
-  const id=++commandId,timer=setTimeout(()=>{pendingCommands.delete(id);toast('小窓の応答がありません。「音源ページを別タブで開く」を使ってください。');},5000);
-  pendingCommands.set(id,{timer,resolve:()=>toast('Chromeの小窓で曲の音源ページを開きました。'),reject:error=>toast(error.message)});
-  window.postMessage({channel,direction:'to-extension',type:'MEDIA_OPEN',id,url},location.origin);return;
- }
- mediaTab=window.open(url,'otonohoshi-yamaha','popup,width=560,height=780');
- window.postMessage({channel,direction:'to-extension',type:'MEDIA_OPENED'},location.origin);
- if(!mediaTab)toast('小窓がブロックされました。「音源ページを別タブで開く」を使ってください。');
- else if(!bridgeReady)toast('音源は小窓で表示します。自動同期には、同じChromeでヘルパーとの接続を確認してください。');
-}
 
-function sendMedia(action,args={}){if(!bridgeReady)return Promise.reject(Error('ヘルパー未接続'));const id=++commandId;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pendingCommands.delete(id);reject(Object.assign(Error('音源から応答がありません。ヤマハのページをF5で再読み込みしてください。'),{name:'ResponseTimeoutError'}));},action==='analyse'?60000:12000);pendingCommands.set(id,{resolve,reject,timer});window.postMessage({channel,direction:'to-extension',type:'MEDIA_COMMAND',id,action,song:titleOf(activeId),url:catalog.find(s=>s.id===activeId)?.audioUrl,...args},location.origin);});}
-window.addEventListener('message',e=>{if(e.source!==window||e.origin!==location.origin||e.data?.channel!==channel||e.data.direction!=='from-extension')return;const m=e.data;if(m.type==='READY'){clearTimeout(bridgeCheckTimer);bridgeReady=true;bridgeError='';bridgeVersion=m.version||'';bridgeCanOpen=!!m.capabilities?.openMedia;bridgeAutoAlign=!!m.capabilities?.autoAlign;updateHelperStatus();if(state.settings.autoHomework&&!autoHomeworkRequested){autoHomeworkRequested=true;refreshHomework();}}else if(m.type==='DISCONNECTED'){clearTimeout(bridgeCheckTimer);bridgeReady=false;bridgeCanOpen=false;mediaReady=false;bridgeError=m.message||'アプリとヤマハをF5で再読み込みしてください。';updateHelperStatus();}else if(m.type==='MEDIA_OPEN_RESULT'){const pending=pendingCommands.get(m.id);if(pending){clearTimeout(pending.timer);pendingCommands.delete(m.id);if(m.ok)pending.resolve(m);else pending.reject(Error(m.error||'小窓を開けませんでした。'));}}else if(m.type==='HOMEWORK'){setHomework({...m.homework,source:'ヤマハ連携'});if(page==='home')renderHome();if(page==='settings')renderSettings();}else if(m.type==='ERROR'){toast(m.message||'ヤマハへのログインを確認してください。');}else if(m.type==='MEDIA_RESULT'){const p=pendingCommands.get(m.id);if(p){clearTimeout(p.timer);pendingCommands.delete(m.id);if(m.ok)p.resolve(m);else p.reject(Object.assign(Error(m.error||'音源を操作できません'),{name:m.errorName||'Error'}));}mediaReady=!!m.controllable;if(m.url)activeFrameUrl=m.url;updateAudioStatus();}});
-async function syncAudio(){if(!engine?.running||state.settings.input==='mic'||!['file','yamaha'].includes(sourceType))return;if(introGate!==null&&engine.beat<introGate)return;const waiting=engine.waiting,want=!waiting,pos=mediaTimeAtBeat(engine.beat,{offset:audioOffset,bpm:bpmOverride||scoreFor(activeId).bpm,startBeat:range==='all'?0:+range});if(sourceType==='file'){if(waiting){audio.pause();audioPlaying=false;}else if(!audioPlaying){introGate=null;audio.currentTime=Math.min(pos,Number.isFinite(audio.duration)?audio.duration:pos);audio.playbackRate=speed;audioPlaying=true;audio.play().catch(()=>{audioPlaying=false;stopPractice();toast('音源を再生できません。ファイルの形式を確認してください。');});}previousWait=waiting;return;}
- if(mediaWait||want===mediaPlaying&&waiting===previousWait)return;const epoch=playbackEpoch;mediaWait=true;previousWait=waiting;try{if(waiting){await sendMedia('pause');mediaClock=null;mediaPlaying=false;}else{const r=await sendMedia('seekplay',{time:pos,rate:speed});if(epoch!==playbackEpoch)return;introGate=null;setMediaClock(r);mediaPlaying=true;}}catch(error){if(epoch!==playbackEpoch)return;engine?.pause();mediaPlaying=false;audio.pause();sendMedia('pause').catch(()=>{});mediaError=mediaFailure(error);updateAudioStatus();if($('#play'))$('#play').textContent='▶ はじめる';toast('音源を再生できず練習を止めました。右の音源欄に原因と対処を表示しています。');}finally{if(epoch===playbackEpoch)mediaWait=false;}}
 document.addEventListener('visibilitychange',()=>{if(document.hidden){stopPractice();if(state.settings.input==='mic')disconnectInput();}});window.addEventListener('pagehide',()=>{audio.pause();disconnectInput();});
-probeHelper();
-updateTop();render();getBookKeys().then(keys=>{bookCount=keys.length;if(page==='settings')renderSettings();}).catch(()=>{});
+startPwa();
+updateTop();
+try {await loadBooks();}
+catch {toast('教材の保存領域を開けませんでした。端末の空き容量とブラウザー設定を確認してください。');}
+render();
 
-if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('./sw.js').catch(()=>{});
 
 
